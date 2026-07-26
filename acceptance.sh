@@ -64,13 +64,26 @@ write_config() {
 JSON
 }
 
+# Every tmux call here goes to a PRIVATE server (-L), never the user's.
+#
+# This matters more than it looks: paw-tmux-paste.sh calls `tmux send-keys -l`
+# with no -t, so the text lands in the attached client's active pane. Driving the
+# script from a detached session on the *shared* server therefore types the
+# sandbox path straight into whatever terminal the user is sitting in. A private
+# server has no attached client of the user's, so the writes stay contained.
+ACC_TMUX_SOCKET="paw-acceptance-$$"
+acctmux() { tmux -L "$ACC_TMUX_SOCKET" "$@"; }
+cleanup_acc_server() { acctmux kill-server 2>/dev/null || true; }
+trap cleanup_acc_server EXIT
+
 paste_in_tmux() {
-    local box="$1" session="acc$$-$RANDOM"
-    tmux new-session -d -s "$session" -x 110 -y 12 "zsh -f" 2>/dev/null || return 1
+    local box="$1" session="acc$RANDOM"
+    acctmux new-session -d -s "$session" -x 110 -y 12 "zsh -f" 2>/dev/null || return 1
     sleep 1.2
-    tmux run-shell -t "$session" "PATH=$box/bin:\$PATH HOME=$box $box/.config/paw/paw-tmux-paste.sh"
+    acctmux run-shell -t "$session" \
+        "PATH=$box/bin:\$PATH HOME=$box TMUX_TMPDIR= $box/.config/paw/paw-tmux-paste.sh"
     sleep 4
-    tmux kill-session -t "$session" 2>/dev/null || true
+    acctmux kill-session -t "$session" 2>/dev/null || true
 }
 
 # What did the writer hand to the terminal on its last run?
