@@ -28,9 +28,13 @@ step() { printf '\n== %s\n' "$1"; }
 
 # ---------------------------------------------------------------- real-cache guard
 #
-# Phase 00 had a guard like this and no later phase kept one, which is how the real
-# cache's file modes changed during the run without anything noticing. It belongs at run
-# level, because this script is what spawns real detached cleaner processes.
+# Phase 00 had a guard like this and no later phase kept one. It belongs at run level
+# because this script is what spawns real detached cleaner processes, and a detached
+# child outliving its sandbox is exactly the shape that could reach the real cache.
+#
+# (The real cache's modes did change during this project -- 1711 files went 0644 -> 0600
+# -- but that was a deliberate one-off the user asked for, taken with a rollback
+# snapshot, not something a guard should have caught. This guard is about accidents.)
 #
 # Strictly read-only: `find` and `stat` walk the directory and read metadata. Nothing
 # here opens a file, so it cannot alter the images either.
