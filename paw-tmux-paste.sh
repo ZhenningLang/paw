@@ -58,6 +58,8 @@ paste_text() {
 }
 
 main() {
+    local has_file file_path FILENAME FILEPATH OUTPUT
+
     if ! command -v pngpaste &>/dev/null; then
         log "pngpaste not found, falling back to text paste"
         paste_text
