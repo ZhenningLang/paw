@@ -4,6 +4,7 @@ Paw CLI - Terminal Text Enhancement Manager
 Usage: paw [status|diagnose|daemon start|stop|restart|cache status|cache clean --dry-run]
 """
 
+import json
 import os
 import sys
 import shutil
@@ -34,6 +35,7 @@ TABBY_PLUGINS = HOME / "Library" / "Application Support" / "tabby" / "plugins"
 TABBY_PAW_PLUGIN = TABBY_PLUGINS / "node_modules" / "tabby-paw"
 TMUX_CONF = HOME / ".tmux.conf"
 TMUX_PASTE_SCRIPT = CONFIG_DIR / "paw-tmux-paste.sh"
+CACHE_SCRIPT_PATH = CONFIG_DIR / "paw_cache.py"
 # Source repo (where this script lives)
 REPO_DIR = Path(__file__).resolve().parent
 
@@ -319,6 +321,23 @@ def _copy_segmenter():
         return False
     return True
 
+def _copy_cache_component():
+    """Install paw_cache.py alongside the writers.
+
+    Every paste path calls it after a successful save, so any feature that writes images
+    has to ship it -- installing only one of them leaves the cache unmanaged.
+    """
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    src = REPO_DIR / "paw_cache.py"
+    if not src.exists():
+        # An already-installed copy is not good enough: it can be an older component than
+        # the writers about to be installed, and the two share a contract.
+        print(f"  {fail('paw_cache.py not found in ' + str(REPO_DIR))}")
+        return False
+    shutil.copy2(src, CACHE_SCRIPT_PATH)
+    os.chmod(CACHE_SCRIPT_PATH, 0o755)
+    return True
+
 def _copy_zsh_widget():
     src = REPO_DIR / "paw.zsh"
     if src.exists():
@@ -411,6 +430,11 @@ def disable_word_seg():
     print(f"  {ok('word segmentation disabled')}")
 
 def enable_image_paste():
+    # Without the cache component the writer would install fine and then silently never
+    # enforce the quota, so a failure here has to stop the whole enable.
+    if not _copy_cache_component():
+        print(f"  {fail('image paste not enabled: cache component is missing')}")
+        return
     if not _iterm2_api_enabled():
         print(f"\n  {warn('iTerm2 Python API must be enabled first:')}")
         print(f"  Settings (Cmd+,) → General → Magic → Enable Python API\n")
@@ -534,6 +558,10 @@ def _build_tabby_plugin():
     return True
 
 def enable_tabby_paw():
+    if not _copy_cache_component():
+        print(f"  {fail('tabby-paw not enabled: cache component is missing')}")
+        return
+    (CONFIG_DIR / "images").mkdir(parents=True, exist_ok=True)
     src_dir = REPO_DIR / "tabby-paw"
     dist_index = src_dir / "dist" / "index.js"
     if not dist_index.exists():
@@ -577,6 +605,9 @@ def check_tmux_paw():
 def enable_tmux_paw():
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     (CONFIG_DIR / "images").mkdir(parents=True, exist_ok=True)
+    if not _copy_cache_component():
+        print(f"  {fail('tmux paste not enabled: cache component is missing')}")
+        return
 
     src = REPO_DIR / "paw-tmux-paste.sh"
     if src.exists():
@@ -815,6 +846,112 @@ def print_header(env):
         print(f"  {'':<12}{t}")
     print()
 
+def _human_bytes(value):
+    if not isinstance(value, int) or value < 0:
+        return "?"
+    size = float(value)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if size < 1024 or unit == "TiB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+
+# Exactly what print_cache() reads, with the type each field must have. A hand-kept list
+# drifts, so a test walks print_cache()'s source and fails if it reads a field absent here.
+# `bool` is checked before `int` on purpose: in Python `isinstance(True, int)` is True, so
+# a payload with `owned_bytes: true` would otherwise print as "1 B".
+CACHE_STATUS_SCHEMA = {
+    "owned_bytes": int,
+    "total_bytes": int,
+    "owned_files": int,
+    "unowned_files": int,
+    "skipped_entries": int,
+    "max_cache_bytes": int,
+    "target_bytes": int,
+    "cache_directory": str,
+    "cleanup_enabled": bool,
+    "over_limit": bool,
+    "disabled_reason": (str, type(None)),
+}
+
+def _has_type(value, expected):
+    if expected is int and isinstance(value, bool):
+        return False
+    return isinstance(value, expected)
+
+def _cache_status():
+    """Read the cache component's own numbers. Returns (payload, exit_code, error).
+
+    `paw status` must never recompute usage itself: two answers that disagree are worse
+    than one. The exit code separates a legitimate custom directory (2) from a config the
+    user needs to fix (1).
+    """
+    script = REPO_DIR / "paw_cache.py"
+    if not script.is_file():
+        return None, None, "cache component is not installed"
+    try:
+        r = subprocess.run(
+            [sys.executable, str(script), "status", "--json"],
+            capture_output=True, text=True, timeout=120,
+        )
+    except Exception as e:
+        return None, None, f"cannot run the cache component: {e}"
+    try:
+        payload = json.loads(r.stdout)
+    except ValueError:
+        return None, r.returncode, f"cache status output was unreadable (exit {r.returncode})"
+    if not isinstance(payload, dict):
+        return None, r.returncode, f"cache status payload was unexpected (exit {r.returncode})"
+    # Validate every field this function's caller will read. Probing one key and then
+    # indexing the rest turns a version mismatch into a traceback from a read-only command.
+    missing = [name for name in CACHE_STATUS_SCHEMA if name not in payload]
+    if missing:
+        return None, r.returncode, (
+            f"cache status payload is missing {', '.join(sorted(missing))} (exit {r.returncode})"
+        )
+    wrong = [
+        name for name, expected in CACHE_STATUS_SCHEMA.items()
+        if not _has_type(payload[name], expected)
+    ]
+    if wrong:
+        return None, r.returncode, (
+            f"cache status payload has wrong-typed {', '.join(sorted(wrong))} (exit {r.returncode})"
+        )
+    return payload, r.returncode, None
+
+def print_cache():
+    print(f"  {bold('Image cache')}")
+    print(f"  {'─' * 56}")
+    payload, exit_code, error = _cache_status()
+    if error:
+        print(f"  {fail(error)}")
+        print()
+        return
+    print(f"  {'Directory':<12}{payload['cache_directory']}")
+    print(
+        f"  {'Usage':<12}{_human_bytes(payload['owned_bytes'])} managed"
+        f" / {_human_bytes(payload['total_bytes'])} total"
+        f" ({payload['owned_files']} of"
+        f" {payload['owned_files'] + payload['unowned_files'] + payload['skipped_entries']} entries)"
+    )
+    print(
+        f"  {'Limit':<12}{_human_bytes(payload['max_cache_bytes'])}"
+        f" (cleanup target {_human_bytes(payload['target_bytes'])})"
+    )
+    reason = payload.get("disabled_reason")
+    if payload.get("cleanup_enabled"):
+        state = ok("enabled")
+    elif exit_code == 1:
+        # A config the user has to fix, not a deliberate choice: say so loudly.
+        state = fail(f"disabled — fix your config: {reason}")
+    elif reason:
+        state = warn(f"disabled — {reason}")
+    else:
+        state = warn("disabled")
+    print(f"  {'Cleanup':<12}{state}")
+    if payload.get("over_limit"):
+        print(f"  {'':<12}{warn('over the limit; the next paste will trigger a cleanup')}")
+    print()
+
 def print_features(features, env):
     print(f"  {bold('Features')}")
     print(f"  {'─' * 56}")
@@ -921,6 +1058,7 @@ def main():
     elif args[0] == "status":
         print_header(env)
         print_features(features, env)
+        print_cache()
     elif args[0] == "diagnose":
         print_header(env)
         diagnose(env)

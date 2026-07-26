@@ -1,5 +1,7 @@
 import importlib.util
 import asyncio
+import contextlib
+import json
 import os
 import sys
 import tempfile
@@ -10,6 +12,80 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# A stand-in for paw_cache.py. It answers check-quota from a canned payload and records
+# what `clean` was actually given, so the writer contract is exercised against a real
+# child process rather than a patched function.
+FAKE_CACHE_SOURCE = '''\
+import os
+import sys
+import time
+
+QUOTA_STDOUT = {quota_stdout!r}
+QUOTA_EXIT = {quota_exit!r}
+CLEAN_EXIT = {clean_exit!r}
+RECORD = {record!r}
+BARRIER = {barrier!r}
+
+arguments = sys.argv[1:]
+if arguments and arguments[0] == "check-quota":
+    sys.stdout.write(QUOTA_STDOUT)
+    raise SystemExit(QUOTA_EXIT)
+
+while BARRIER and os.path.exists(BARRIER):
+    time.sleep(0.005)
+
+payload = b""
+if "--exclude-file" in arguments:
+    with open(arguments[arguments.index("--exclude-file") + 1], "rb") as handle:
+        payload = handle.read()
+if RECORD:
+    with open(RECORD, "wb") as handle:
+        handle.write("\\0".join(arguments).encode("utf-8") + b"\\n")
+        handle.write(payload)
+raise SystemExit(CLEAN_EXIT)
+'''
+
+
+def write_fake_cache(home, quota_stdout="", quota_exit=0, clean_exit=0, record=None, barrier=None):
+    script = home / ".config" / "paw" / "paw_cache.py"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(
+        FAKE_CACHE_SOURCE.format(
+            quota_stdout=quota_stdout,
+            quota_exit=quota_exit,
+            clean_exit=clean_exit,
+            record=str(record) if record else None,
+            barrier=str(barrier) if barrier else None,
+        )
+    )
+    return script
+
+
+def quota_json(allowed=True, enforced=True, size=8, maximum=4096, reason_code="within-cache-limit"):
+    return json.dumps(
+        {
+            "allowed": allowed,
+            "enforced": enforced,
+            "size": size,
+            "max": maximum,
+            "reason_code": reason_code,
+            "reason": f"{reason_code} explanation",
+        }
+    )
+
+
+@contextlib.contextmanager
+def isolated_tempdir(root):
+    """Put exclude temps inside the sandbox so assertions cannot see other runs.
+
+    Scoped rather than registered as a cleanup: a subTest loop would otherwise keep
+    pointing tempfile at the previous iteration's deleted directory.
+    """
+    directory = root / "tmp"
+    directory.mkdir(parents=True, exist_ok=True)
+    with mock.patch.object(tempfile, "tempdir", str(directory)):
+        yield directory
 
 
 def load_paw(home):
@@ -23,11 +99,38 @@ def load_paw(home):
     return module
 
 
-class ImageWriteSafetyTests(unittest.TestCase):
+class Session:
+    def __init__(self):
+        self.sent = []
+
+    async def async_send_text(self, text):
+        self.sent.append(text)
+
+
+class PawModuleTestCase(unittest.TestCase):
+    def load_paw(self, home):
+        """Load paw.py against a sandbox HOME and close its log handler afterwards.
+
+        Leaving the handler open is what produced the ResourceWarning noise; the tests
+        release it explicitly instead of muting the warning.
+        """
+        module = load_paw(home)
+        self.addCleanup(self.close_log_handlers, module)
+        return module
+
+    @staticmethod
+    def close_log_handlers(module):
+        for handler in list(module.logger.handlers):
+            module.logger.removeHandler(handler)
+            handler.close()
+
+
+
+class ImageWriteSafetyTests(PawModuleTestCase):
     def test_dangerous_filename_formats_are_rejected_before_writes(self):
         for filename_format in ("nested/%Y", "../%Y", "line\n%Y", "nul\0%Y"):
             with self.subTest(filename_format=repr(filename_format)), tempfile.TemporaryDirectory() as root:
-                module = load_paw(Path(root))
+                module = self.load_paw(Path(root))
                 config = {
                     "paste_image": {
                         "save_directory": str(Path(root) / "images"),
@@ -41,14 +144,11 @@ class ImageWriteSafetyTests(unittest.TestCase):
                 makedirs.assert_not_called()
                 run.assert_not_called()
                 error.assert_called_once()
-                for handler in list(module.logging.getLogger().handlers):
-                    handler.close()
-                    module.logging.getLogger().removeHandler(handler)
 
     def test_dangerous_strftime_expansions_are_rejected_before_writes(self):
         for filename_format in ("%n", "%x", "%D"):
             with self.subTest(filename_format=filename_format), tempfile.TemporaryDirectory() as root:
-                module = load_paw(Path(root))
+                module = self.load_paw(Path(root))
                 config = {
                     "paste_image": {
                         "save_directory": str(Path(root) / "images"),
@@ -62,20 +162,10 @@ class ImageWriteSafetyTests(unittest.TestCase):
                 makedirs.assert_not_called()
                 run.assert_not_called()
                 error.assert_called_once()
-                for handler in list(module.logging.getLogger().handlers):
-                    handler.close()
-                    module.logging.getLogger().removeHandler(handler)
 
     def test_send_gate_rejects_newline_from_image_output_format(self):
-        class Session:
-            def __init__(self):
-                self.sent = []
-
-            async def async_send_text(self, text):
-                self.sent.append(text)
-
         with tempfile.TemporaryDirectory() as root:
-            module = load_paw(Path(root))
+            module = self.load_paw(Path(root))
             session = Session()
             image_path = str(Path(root) / "image.png")
             config = {"paste_image": {"output_format": "{path}\nrm -rf /tmp/evil"}}
@@ -85,27 +175,17 @@ class ImageWriteSafetyTests(unittest.TestCase):
                 asyncio.run(module.handle_paste(session, config))
             self.assertEqual(session.sent, [])
             error.assert_called_once_with("Refusing to send text containing a newline")
-            for handler in list(module.logging.getLogger().handlers):
-                handler.close()
-                module.logging.getLogger().removeHandler(handler)
 
     def test_send_gate_preserves_single_line_text(self):
-        class Session:
-            def __init__(self):
-                self.sent = []
-
-            async def async_send_text(self, text):
-                self.sent.append(text)
-
         with tempfile.TemporaryDirectory() as root:
-            module = load_paw(Path(root))
+            module = self.load_paw(Path(root))
             session = Session()
             self.assertTrue(asyncio.run(module.send_text_to_session(session, "safe path with spaces.png")))
             self.assertEqual(session.sent, ["safe path with spaces.png"])
 
     def test_tiff_fallback_uses_scoped_temp_file_when_directory_contains_png(self):
         with tempfile.TemporaryDirectory() as root:
-            module = load_paw(Path(root))
+            module = self.load_paw(Path(root))
             save_dir = Path(root) / "my.png.cache"
             calls = []
 
@@ -137,7 +217,7 @@ class ImageWriteSafetyTests(unittest.TestCase):
 
     def test_tiff_fallback_cleans_partial_output_and_temp_when_conversion_fails(self):
         with tempfile.TemporaryDirectory() as root:
-            module = load_paw(Path(root))
+            module = self.load_paw(Path(root))
             save_dir = Path(root) / "images"
             sentinel = save_dir / "keep.tiff"
             save_dir.mkdir()
@@ -168,7 +248,7 @@ class ImageWriteSafetyTests(unittest.TestCase):
 
     def test_tiff_fallback_failure_does_not_remove_preexisting_final_file(self):
         with tempfile.TemporaryDirectory() as root:
-            module = load_paw(Path(root))
+            module = self.load_paw(Path(root))
             save_dir = Path(root) / "images"
             save_dir.mkdir()
             existing = save_dir / "20260101_000000.png"
@@ -197,7 +277,7 @@ class ImageWriteSafetyTests(unittest.TestCase):
 
     def test_pngpaste_timeout_cleans_partial_output_and_returns_none(self):
         with tempfile.TemporaryDirectory() as root:
-            module = load_paw(Path(root))
+            module = self.load_paw(Path(root))
             save_dir = Path(root) / "images"
             save_dir.mkdir()
             final_path = save_dir / "20260101_000000.png"
@@ -223,7 +303,7 @@ class ImageWriteSafetyTests(unittest.TestCase):
 
     def test_tiff_fallback_handles_osascript_failure_and_unique_temps(self):
         with tempfile.TemporaryDirectory() as root:
-            module = load_paw(Path(root))
+            module = self.load_paw(Path(root))
             save_dir = Path(root) / "images"
             save_dir.mkdir()
             observed_temp_paths = []
@@ -246,7 +326,7 @@ class ImageWriteSafetyTests(unittest.TestCase):
 
     def test_tiff_fallback_cleans_transaction_files_when_sips_raises(self):
         with tempfile.TemporaryDirectory() as root:
-            module = load_paw(Path(root))
+            module = self.load_paw(Path(root))
             save_dir = Path(root) / "images"
             save_dir.mkdir()
 
@@ -269,7 +349,7 @@ class ImageWriteSafetyTests(unittest.TestCase):
 
     def test_tiff_failure_leaves_another_writer_final_file_untouched(self):
         with tempfile.TemporaryDirectory() as root:
-            module = load_paw(Path(root))
+            module = self.load_paw(Path(root))
             save_dir = Path(root) / "images"
             save_dir.mkdir()
             final_path = save_dir / "20260101_000000.png"
@@ -291,6 +371,519 @@ class ImageWriteSafetyTests(unittest.TestCase):
 
             self.assertEqual(final_path.read_bytes(), b"other writer output")
             self.assertEqual(list(save_dir.glob(".paw-tmp-*")), [])
+
+
+class ClipboardFileUrlTests(PawModuleTestCase):
+    """QA11 -- Finder puts the file icon on the clipboard as an image too."""
+
+    def osascript_responses(self, module, furl_info, furl_path, image_flavour=True):
+        def run(command, **kwargs):
+            script = command[2]
+            if "«class furl»" in script and "clipboard info" in script:
+                return types.SimpleNamespace(returncode=0, stdout=furl_info)
+            if "«class furl»" in script:
+                return types.SimpleNamespace(returncode=0, stdout=furl_path)
+            if "clipboard info" in script:
+                return types.SimpleNamespace(returncode=0, stdout="yes" if image_flavour else "no")
+            self.fail(f"unexpected command: {command}")
+
+        return mock.patch.object(module.subprocess, "run", side_effect=run)
+
+    def test_finder_file_url_wins_over_the_icon_image(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            module = self.load_paw(home)
+            copied = home / "report final.pdf"
+            copied.write_text("payload")
+            session = Session()
+            saved = []
+
+            with self.osascript_responses(module, "yes\n", f"{copied}\n"), mock.patch.object(
+                module, "save_clipboard_image", side_effect=lambda config: saved.append(config)
+            ):
+                asyncio.run(module.handle_paste(session, {}))
+
+            self.assertEqual(session.sent, [str(copied)])
+            self.assertEqual(saved, [])
+
+    def test_plain_image_without_a_file_url_still_takes_the_image_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            module = self.load_paw(home)
+            session = Session()
+            image_path = str(home / "images" / "20260101_000000.png")
+
+            with self.osascript_responses(module, "no\n", ""), mock.patch.object(
+                module, "save_clipboard_image", return_value=image_path
+            ):
+                asyncio.run(module.handle_paste(session, {}))
+
+            self.assertEqual(session.sent, [image_path])
+
+    def test_a_file_url_pointing_nowhere_falls_through_to_the_image_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            module = self.load_paw(home)
+            session = Session()
+            image_path = str(home / "images" / "20260101_000000.png")
+
+            with self.osascript_responses(module, "yes\n", f"{home / 'gone.txt'}\n"), mock.patch.object(
+                module, "save_clipboard_image", return_value=image_path
+            ):
+                asyncio.run(module.handle_paste(session, {}))
+
+            self.assertEqual(session.sent, [image_path])
+
+
+class MalformedConfigTests(PawModuleTestCase):
+    """K17 says a broken config still saves. That has to survive the real load chain."""
+
+    def write_config(self, home, document):
+        (home / ".config" / "paw").mkdir(parents=True, exist_ok=True)
+        (home / ".config" / "paw" / "config.json").write_text(document)
+
+    def test_a_structurally_invalid_section_falls_back_instead_of_raising(self):
+        for document in (
+            json.dumps({"paste_image": []}),
+            json.dumps({"paste_image": "nope"}),
+            json.dumps({"paste_image": 7}),
+        ):
+            with self.subTest(document=document), tempfile.TemporaryDirectory() as root:
+                home = Path(root)
+                self.write_config(home, document)
+                module = self.load_paw(home)
+                save_dir = home / ".config" / "paw" / "images"
+                save_dir.mkdir(parents=True, exist_ok=True)
+
+                # load_config resolves HOME at call time, so the redirect has to be live
+                # for the call -- otherwise this reads the ambient config and passes for
+                # the wrong reason.
+                with mock.patch.dict(os.environ, {"HOME": str(home)}):
+                    config = module.load_config()
+                # The default section must survive a wrong-typed override.
+                self.assertIsInstance(config["paste_image"], dict)
+                self.assertEqual(config["paste_image"]["filename_format"], "%Y%m%d_%H%M%S")
+
+                real_run = module.subprocess.run
+
+                def run(command, **kwargs):
+                    if command[0] == "pngpaste":
+                        Path(command[1]).write_bytes(b"\x89PNG\r\n\x1a\n")
+                        return types.SimpleNamespace(returncode=0, stdout="")
+                    return real_run(command, **kwargs)
+
+                # save_directory is expanded at call time, so HOME has to stay redirected
+                # for the call as well as for the import.
+                with mock.patch.dict(os.environ, {"HOME": str(home)}), \
+                        mock.patch.object(module.subprocess, "run", side_effect=run), \
+                        mock.patch.object(module, "datetime") as now:
+                    now.now.return_value.strftime.return_value = "20260101_000000"
+                    result = module.save_clipboard_image(config)
+
+                self.assertEqual(result, str(save_dir / "20260101_000000.png"))
+
+    def test_the_writer_guards_the_section_itself_not_only_the_loader(self):
+        """Defence in depth: a config built anywhere else must not crash the paste."""
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            module = self.load_paw(home)
+            save_dir = home / ".config" / "paw" / "images"
+            save_dir.mkdir(parents=True)
+
+            real_run = module.subprocess.run
+
+            def run(command, **kwargs):
+                if command[0] == "pngpaste":
+                    Path(command[1]).write_bytes(b"\x89PNG\r\n\x1a\n")
+                    return types.SimpleNamespace(returncode=0, stdout="")
+                return real_run(command, **kwargs)
+
+            # Bypasses load_config entirely, the way another caller could.
+            with mock.patch.dict(os.environ, {"HOME": str(home)}), \
+                    mock.patch.object(module.subprocess, "run", side_effect=run), \
+                    mock.patch.object(module, "datetime") as now:
+                now.now.return_value.strftime.return_value = "20260101_000000"
+                result = module.save_clipboard_image({"paste_image": []})
+
+            self.assertEqual(result, str(save_dir / "20260101_000000.png"))
+
+    def test_a_wrong_typed_field_falls_back_loudly_instead_of_raising(self):
+        """A hand-edited config with one bad field is the ordinary broken-config shape."""
+        cases = (
+            ("save_directory", []),
+            ("save_directory", 7),
+            ("filename_format", 7),
+            ("filename_format", None),
+            ("output_format", 7),
+            ("output_format", {"a": 1}),
+        )
+        for field, value in cases:
+            with self.subTest(field=field, value=value), tempfile.TemporaryDirectory() as root:
+                home = Path(root)
+                self.write_config(home, json.dumps({"paste_image": {field: value}}))
+                module = self.load_paw(home)
+                save_dir = home / ".config" / "paw" / "images"
+                save_dir.mkdir(parents=True, exist_ok=True)
+
+                real_run = module.subprocess.run
+
+                def run(command, **kwargs):
+                    if command[0] == "pngpaste":
+                        Path(command[1]).write_bytes(b"\x89PNG\r\n\x1a\n")
+                        return types.SimpleNamespace(returncode=0, stdout="")
+                    return real_run(command, **kwargs)
+
+                with mock.patch.dict(os.environ, {"HOME": str(home)}):
+                    config = module.load_config()
+                    with mock.patch.object(module.logger, "error") as error, \
+                            mock.patch.object(module.subprocess, "run", side_effect=run), \
+                            mock.patch.object(module, "datetime") as now:
+                        now.now.return_value.strftime.return_value = "20260101_000000"
+                        result = module.save_clipboard_image(config)
+
+                # Saves (K17), uses the default, and says so.
+                self.assertEqual(result, str(save_dir / "20260101_000000.png"))
+                self.assertIn(
+                    f"Invalid paste_image.{field}",
+                    " ".join(str(call) for call in error.call_args_list),
+                )
+
+    def test_a_wrong_typed_output_format_still_sends_a_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            module = self.load_paw(home)
+            session = Session()
+            image_path = str(home / "images" / "20260101_000000.png")
+
+            with mock.patch.object(module, "clipboard_file_path", return_value=None), \
+                    mock.patch.object(module, "has_clipboard_image", return_value=True), \
+                    mock.patch.object(module, "save_clipboard_image", return_value=image_path):
+                asyncio.run(module.handle_paste(session, {"paste_image": {"output_format": 7}}))
+
+            self.assertEqual(session.sent, [image_path])
+
+    def test_an_untrusted_limit_survives_field_sanitisation(self):
+        """The limit must reach configured_max_bytes unchanged, or the shortcut is unsafe."""
+        with tempfile.TemporaryDirectory() as root:
+            module = self.load_paw(Path(root))
+            settings = module.paste_image_settings({"paste_image": {"max_cache_bytes": 4096}})
+            self.assertEqual(module.configured_max_bytes(settings), 4096)
+            for bad in ("4096", 0, -1, True, None):
+                self.assertIsNone(
+                    module.configured_max_bytes(
+                        module.paste_image_settings({"paste_image": {"max_cache_bytes": bad}})
+                    ),
+                    bad,
+                )
+
+    def test_a_structurally_invalid_section_still_sends_the_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            self.write_config(home, json.dumps({"paste_image": []}))
+            module = self.load_paw(home)
+            session = Session()
+            image_path = str(home / "images" / "20260101_000000.png")
+
+            with mock.patch.object(module, "clipboard_file_path", return_value=None), \
+                    mock.patch.object(module, "has_clipboard_image", return_value=True), \
+                    mock.patch.object(module, "save_clipboard_image", return_value=image_path):
+                asyncio.run(module.handle_paste(session, {"paste_image": []}))
+
+            self.assertEqual(session.sent, [image_path])
+
+
+class QuotaAndCleanupTests(PawModuleTestCase):
+    def stage_and_save(self, module, save_dir, payload=b"\x89PNG\r\n\x1a\n", max_cache_bytes=None):
+        """Drive the real save path with pngpaste faked and the cache child left real.
+
+        `max_cache_bytes` must be below the payload size for the component to be consulted
+        at all -- below the limit the writer answers from the config alone.
+        """
+        real_run = module.subprocess.run
+
+        def run(command, **kwargs):
+            if command[0] == "pngpaste":
+                Path(command[1]).write_bytes(payload)
+                return types.SimpleNamespace(returncode=0, stdout="")
+            return real_run(command, **kwargs)
+
+        section = {"save_directory": str(save_dir)}
+        if max_cache_bytes is not None:
+            section["max_cache_bytes"] = max_cache_bytes
+        with mock.patch.object(module.subprocess, "run", side_effect=run), mock.patch.object(
+            module, "datetime"
+        ) as now:
+            now.now.return_value.strftime.return_value = "20260101_000000"
+            return module.save_clipboard_image({"paste_image": section})
+
+    def join_cleanups(self, module):
+        for thread in list(module.cleanup_threads):
+            thread.join(timeout=10)
+            self.assertFalse(thread.is_alive())
+
+    def test_published_image_is_excluded_from_the_cleanup_it_triggers(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            module = self.load_paw(home)
+            save_dir = home / ".config" / "paw" / "images"
+            save_dir.mkdir(parents=True)
+            record = home / "clean-record"
+            barrier = home / "barrier"
+            barrier.write_text("held")
+            script = write_fake_cache(home, quota_stdout=quota_json(), record=record, barrier=barrier)
+
+            with isolated_tempdir(home) as temps:
+                result = self.stage_and_save(module, save_dir)
+
+            self.assertEqual(result, str(save_dir / "20260101_000000.png"))
+            self.assertTrue(Path(result).is_file())
+            self.assertEqual(list(save_dir.glob(".paw-tmp-*")), [])
+
+            # The child is still blocked, so its exclude file must not have been reclaimed.
+            self.assertEqual(len(module.cleanup_threads), 1)
+            excludes = list(temps.glob("paw-exclude-*"))
+            self.assertTrue(excludes)
+            barrier.unlink()
+            self.join_cleanups(module)
+
+            argv, _, payload = record.read_bytes().partition(b"\n")
+            self.assertEqual(
+                argv.split(b"\0"),
+                [b"clean", b"--exclude-file", os.fsencode(str(excludes[0]))],
+            )
+            self.assertEqual(payload, b"20260101_000000.png\0")
+            self.assertFalse(excludes[0].exists())
+            self.assertTrue(script.is_file())
+
+    def test_exclude_file_is_written_with_the_narrowest_mode(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            module = self.load_paw(home)
+            barrier = home / "barrier"
+            barrier.write_text("held")
+            write_fake_cache(home, barrier=barrier)
+
+            with isolated_tempdir(home) as temps:
+                thread = module.trigger_cache_cleanup("20260101_000000.png")
+
+            excludes = list(temps.glob("paw-exclude-*"))
+            self.assertEqual(len(excludes), 1)
+            self.assertEqual(excludes[0].stat().st_mode & 0o777, 0o600)
+            barrier.unlink()
+            thread.join(timeout=10)
+            self.assertFalse(excludes[0].exists())
+
+    def test_oversized_image_is_never_published_and_leaves_no_temp(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            module = self.load_paw(home)
+            save_dir = home / ".config" / "paw" / "images"
+            save_dir.mkdir(parents=True)
+            neighbour = save_dir / "20250101_000000.png"
+            neighbour.write_bytes(b"\x89PNG\r\n\x1a\nkeep")
+            write_fake_cache(
+                home,
+                quota_stdout=quota_json(
+                    allowed=False, size=8, maximum=4, reason_code="single-file-over-quota"
+                ),
+                quota_exit=5,
+            )
+
+            with mock.patch.object(module.logger, "error") as error:
+                result = self.stage_and_save(module, save_dir, max_cache_bytes=4)
+
+            self.assertIsNone(result)
+            self.assertFalse((save_dir / "20260101_000000.png").exists())
+            self.assertEqual(list(save_dir.glob(".paw-tmp-*")), [])
+            self.assertEqual(neighbour.read_bytes(), b"\x89PNG\r\n\x1a\nkeep")
+            self.assertEqual(module.cleanup_threads, [])
+            message = " ".join(str(call) for call in error.call_args_list)
+            self.assertIn("Refusing to save image", message)
+            self.assertIn("size=8", message)
+            self.assertIn("max=4", message)
+
+    def test_oversized_image_falls_back_to_text_paste(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            module = self.load_paw(home)
+            session = Session()
+
+            def run(command, **kwargs):
+                if command[0] == "pbpaste":
+                    return types.SimpleNamespace(returncode=0, stdout="clipboard text")
+                self.fail(f"unexpected command: {command}")
+
+            with mock.patch.object(module, "clipboard_file_path", return_value=None), mock.patch.object(
+                module, "has_clipboard_image", return_value=True
+            ), mock.patch.object(
+                module, "save_clipboard_image", return_value=None
+            ), mock.patch.object(module.subprocess, "run", side_effect=run):
+                asyncio.run(module.handle_paste(session, {}))
+
+            self.assertEqual(session.sent, ["clipboard text"])
+
+    def test_every_non_refusing_reason_code_still_publishes(self):
+        cases = (
+            (quota_json(reason_code="within-cache-limit"), 0, False),
+            (quota_json(enforced=False, reason_code="cleanup-disabled"), 0, False),
+            (quota_json(enforced=False, reason_code="boundary-not-cache-root"), 2, False),
+            (quota_json(enforced=False, reason_code="invalid-config"), 2, True),
+        )
+        for stdout, exit_code, expect_config_warning in cases:
+            with self.subTest(payload=stdout), tempfile.TemporaryDirectory() as root:
+                home = Path(root)
+                module = self.load_paw(home)
+                save_dir = home / ".config" / "paw" / "images"
+                save_dir.mkdir(parents=True)
+                write_fake_cache(home, quota_stdout=stdout, quota_exit=exit_code)
+
+                with mock.patch.object(module.logger, "error") as error:
+                    result = self.stage_and_save(module, save_dir, max_cache_bytes=4)
+
+                self.assertEqual(result, str(save_dir / "20260101_000000.png"))
+                self.join_cleanups(module)
+                message = " ".join(str(call) for call in error.call_args_list)
+                self.assertNotIn("Refusing to save image", message)
+                self.assertEqual("Paw config is invalid" in message, expect_config_warning)
+
+    def test_integration_faults_never_masquerade_as_a_quota_refusal(self):
+        cases = (
+            ("no-output", "", 0),
+            ("malformed-json", "not json", 0),
+            ("missing-field", json.dumps({"allowed": True, "size": 8, "max": 4096}), 0),
+            (
+                "wrong-type",
+                json.dumps(
+                    {
+                        "allowed": "true",
+                        "enforced": True,
+                        "size": 8,
+                        "max": 4096,
+                        "reason_code": "within-cache-limit",
+                        "reason": "ok",
+                    }
+                ),
+                0,
+            ),
+            ("contradicts-exit-code", quota_json(reason_code="within-cache-limit"), 5),
+        )
+        for label, stdout, exit_code in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as root:
+                home = Path(root)
+                module = self.load_paw(home)
+                save_dir = home / ".config" / "paw" / "images"
+                save_dir.mkdir(parents=True)
+                write_fake_cache(home, quota_stdout=stdout, quota_exit=exit_code)
+
+                with mock.patch.object(module.logger, "error") as error:
+                    result = self.stage_and_save(module, save_dir, max_cache_bytes=4)
+
+                self.assertEqual(result, str(save_dir / "20260101_000000.png"))
+                self.join_cleanups(module)
+                message = " ".join(str(call) for call in error.call_args_list)
+                self.assertNotIn("Refusing to save image", message)
+                self.assertIn("Cache quota check", message)
+
+    def test_an_image_under_the_limit_costs_no_quota_subprocess(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            module = self.load_paw(home)
+            save_dir = home / ".config" / "paw" / "images"
+            save_dir.mkdir(parents=True)
+            write_fake_cache(home, quota_stdout=quota_json())
+
+            with mock.patch.object(module, "cache_quota_decision") as consulted:
+                result = self.stage_and_save(module, save_dir)
+                self.join_cleanups(module)
+
+            self.assertEqual(result, str(save_dir / "20260101_000000.png"))
+            # Only a refusal needs the component, and a refusal needs size > max.
+            consulted.assert_not_called()
+
+    def test_a_size_above_the_limit_does_consult_the_component(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            module = self.load_paw(home)
+            save_dir = home / ".config" / "paw" / "images"
+            save_dir.mkdir(parents=True)
+            write_fake_cache(home, quota_stdout=quota_json())
+
+            real_run = module.subprocess.run
+
+            def run(command, **kwargs):
+                if command[0] == "pngpaste":
+                    Path(command[1]).write_bytes(b"\x89PNG\r\n\x1a\n")
+                    return types.SimpleNamespace(returncode=0, stdout="")
+                return real_run(command, **kwargs)
+
+            with mock.patch.object(module, "cache_quota_decision") as consulted, \
+                    mock.patch.object(module.subprocess, "run", side_effect=run), \
+                    mock.patch.object(module, "datetime") as now:
+                consulted.return_value = None
+                now.now.return_value.strftime.return_value = "20260101_000000"
+                module.save_clipboard_image(
+                    {"paste_image": {"save_directory": str(save_dir), "max_cache_bytes": 4}}
+                )
+                self.join_cleanups(module)
+
+            consulted.assert_called_once_with(8)
+
+    def test_an_untrustworthy_limit_always_consults_the_component(self):
+        for value in ("4096", 0, -1, None, True):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as root:
+                home = Path(root)
+                module = self.load_paw(home)
+                self.assertIsNone(module.configured_max_bytes({"max_cache_bytes": value}))
+
+    def test_a_missing_cache_component_keeps_the_pre_cache_behaviour(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            module = self.load_paw(home)
+            save_dir = home / ".config" / "paw" / "images"
+            save_dir.mkdir(parents=True)
+
+            with isolated_tempdir(home) as temps:
+                result = self.stage_and_save(module, save_dir)
+
+            self.assertEqual(result, str(save_dir / "20260101_000000.png"))
+            self.assertEqual(module.cleanup_threads, [])
+            self.assertEqual(list(temps.glob("paw-exclude-*")), [])
+
+    def test_cleanup_exit_codes_never_touch_the_published_image(self):
+        for exit_code, note in (
+            (3, "another cleanup is already running"),
+            (4, "stopped at its per-run deletion cap"),
+            (6, "audit log is unavailable"),
+            (1, "failed with status 1"),
+        ):
+            with self.subTest(exit_code=exit_code), tempfile.TemporaryDirectory() as root:
+                home = Path(root)
+                module = self.load_paw(home)
+                save_dir = home / ".config" / "paw" / "images"
+                save_dir.mkdir(parents=True)
+                write_fake_cache(home, quota_stdout=quota_json(), clean_exit=exit_code)
+
+                with isolated_tempdir(home) as temps, mock.patch.object(module.logger, "info") as info:
+                    result = self.stage_and_save(module, save_dir)
+                    self.join_cleanups(module)
+
+                self.assertTrue(Path(result).is_file())
+                self.assertIn(note, " ".join(str(call) for call in info.call_args_list))
+                self.assertEqual(list(temps.glob("paw-exclude-*")), [])
+
+    def test_a_cleanup_that_cannot_start_still_reclaims_its_exclude_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            module = self.load_paw(home)
+            write_fake_cache(home)
+
+            with isolated_tempdir(home) as temps, mock.patch.object(
+                module.subprocess, "Popen", side_effect=OSError("no exec")
+            ), mock.patch.object(module.logger, "error") as error:
+                self.assertIsNone(module.trigger_cache_cleanup("20260101_000000.png"))
+
+            self.assertEqual(list(temps.glob("paw-exclude-*")), [])
+            self.assertIn("Cache cleanup could not start", str(error.call_args))
 
 
 if __name__ == "__main__":

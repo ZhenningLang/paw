@@ -90,9 +90,12 @@ keybind = cmd+v=text:\x16
 
 ```bash
 paw              # 交互式主界面（查看状态、启停功能）
-paw status       # 非交互式状态查看
+paw status       # 非交互式状态查看（含图片缓存用量与清理状态）
 paw diagnose     # 诊断 + 自动修复
 paw daemon start|stop|restart|status
+
+paw cache status            # 图片缓存三栏用量（managed / 未识别 / 跳过）
+paw cache clean --dry-run   # 列出「将会删除」的清单，不实际删除
 ```
 
 ### 配置文件
@@ -104,7 +107,9 @@ paw daemon start|stop|restart|status
     "paste_image": {
         "save_directory": "~/.config/paw/images",
         "filename_format": "%Y%m%d_%H%M%S",
-        "output_format": "{path}"
+        "output_format": "{path}",
+        "max_cache_bytes": 1073741824,
+        "cleanup_enabled": true
     }
 }
 ```
@@ -114,6 +119,28 @@ paw daemon start|stop|restart|status
 | `save_directory` | 图片保存目录 | `~/.config/paw/images` |
 | `filename_format` | 文件名时间格式 (strftime) | `%Y%m%d_%H%M%S` |
 | `output_format` | 输出模板，变量：`{path}` `{filename}` `{dir}` | `{path}` |
+| `max_cache_bytes` | 图片缓存磁盘上限（字节） | `1073741824`（1 GiB） |
+| `cleanup_enabled` | 是否自动清理缓存 | `true` |
+
+三条粘贴路径（iTerm2 / Tabby / tmux）读同一份 `config.json`，所以配额在哪个终端里粘贴都一样生效。
+
+### 图片缓存自动清理
+
+**默认开启。** 每次成功保存图片后，Paw 会调用 `paw_cache.py` 做一次清理：缓存超过 `max_cache_bytes` 时，按文件名时间戳从旧到新删除，删到上限的 **80% 水位线**为止（1 GiB 上限即删到约 819 MiB）。iTerm2 与 Tabby 把清理放到后台子进程；tmux 在没有 `setsid` 的系统上先把路径发给终端、再同步跑清理，所以你看到路径的时间不受清理影响。
+
+**这次粘贴的图片，不会被它自己触发的那次清理删除**（调用时会把它排除掉）。删除顺序按文件名排序，所以在**默认时间格式且系统时钟正常**的前提下，新文件排在删除队列末尾，也不会被别处触发的清理选中。把 `filename_format` 改成非单调格式（例如 `%S%M%H`）或时钟回拨时，这条不再成立。
+
+删除范围严格限定在 `~/.config/paw/images/` 内、且同时满足以下全部条件的文件：文件名匹配 Paw 的命名格式、内容是合法 PNG、是普通文件、硬链接数为 1。不符合的一律跳过（`paw cache status` 会分栏列出）。把 `save_directory` 指到别处时，自动清理会**整体禁用**并在 `paw status` 里显示原因。
+
+> **行为变化提示**：几周前粘贴到对话、笔记或编辑器里的**本地图片路径，会随着自动清理而失效**（指向的缓存文件被删了）。这不是删除你的原始图片，只是 Paw 缓存副本的回收。需要长期保留的图片请另存到缓存目录之外，或把 `cleanup_enabled` 设为 `false`。
+
+**文件权限**：本版本之后**新写入**的缓存图片按 `0600` 保存（仅本人可读）。**已有的历史图片不会被改动**，仍保持它们当初的权限（通常是 `0644`，同机其他用户可读）—— Paw 不会去改你已有文件的权限。想收紧存量文件请自行执行：
+
+```bash
+chmod 600 ~/.config/paw/images/*.png
+```
+
+单个文件本身就超过 `max_cache_bytes` 时会被拒绝保存（存了也必然立刻被清掉），此时回退为普通文本粘贴并记录到 `~/.config/paw/paw.log`；由于此时剪贴板里是图片而不是文本，**终端上不会出现任何内容**，只有日志里有一行说明。
 
 ## 架构
 
@@ -124,8 +151,11 @@ paw daemon start|stop|restart|status
 ├── paw.zsh             # zle widget + 按键绑定
 ├── paw.py              # iTerm2 图片粘贴插件
 ├── paw-tmux-paste.sh   # tmux 图片粘贴脚本
+├── paw_cache.py        # 图片缓存配额与清理（唯一执行删除的组件）
 ├── venv/               # Python 虚拟环境 (jieba)
 ├── config.json         # 用户配置
+├── paw.log             # 粘贴与清理日志（含每次删除的审计记录）
+├── paw_cache.lock      # 清理互斥锁（防止并发超删）
 ├── paw.sock            # daemon socket
 ├── paw.pid             # daemon PID
 └── images/             # 粘贴的图片

@@ -107,50 +107,81 @@ def expected_status_fields():
     }
 
 
+QUOTA_FIELDS = {"allowed", "enforced", "size", "max", "reason_code", "reason"}
+
+
 class CacheQuotaTests(unittest.TestCase):
-    def assert_quota_result(self, result, code, allowed, size, maximum, reason):
+    """K17 (Phase 03 T1a): `allowed` is the writer's save decision and always agrees with rc."""
+
+    def assert_quota_result(self, result, code, allowed, enforced, size, maximum, reason_code):
         self.assertEqual(result.returncode, code, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(set(payload), QUOTA_FIELDS)
+        self.assertIsInstance(payload["allowed"], bool)
+        self.assertIsInstance(payload["enforced"], bool)
+        self.assertIsInstance(payload["size"], int)
+        self.assertIsInstance(payload["max"], int)
+        self.assertIsInstance(payload["reason_code"], str)
+        self.assertIsInstance(payload["reason"], str)
+        self.assertTrue(payload["reason"])
         self.assertEqual(
-            json.loads(result.stdout),
-            {"allowed": allowed, "size": size, "max": maximum, "reason": reason},
+            (payload["allowed"], payload["enforced"], payload["size"], payload["max"], payload["reason_code"]),
+            (allowed, enforced, size, maximum, reason_code),
         )
+        # The writer contract: only exit code 5 refuses a save, and `allowed` says so too.
+        self.assertEqual(payload["allowed"], code != 5)
+        return payload
 
-    def test_check_quota_accepts_size_at_limit_without_filesystem_side_effects(self):
+    def assert_writer_would_save(self, payload, expected):
+        """`allowed` must be directly usable as "should the writer save this file?"."""
+        self.assertEqual(payload["allowed"], expected)
+
+    def test_qa1_quota_enforced_and_size_at_limit_is_accepted_without_side_effects(self):
         with tempfile.TemporaryDirectory() as root:
             home = Path(root) / "home"
-            write_config(home, max_cache_bytes=4096)
-            before = sorted(path.relative_to(home) for path in home.rglob("*"))
+            images = write_config(home, max_cache_bytes=4096)
+            images.mkdir()
+            (images / "sentinel").write_text("unchanged")
+            before = file_snapshot(home)
 
-            result = run_cache(home, "check-quota", "--size", "4096", "--json")
-
-            self.assert_quota_result(result, 0, True, 4096, 4096, "within-cache-limit")
-            self.assertEqual(sorted(path.relative_to(home) for path in home.rglob("*")), before)
-
-    def test_check_quota_rejects_only_sizes_above_limit_and_boundary_takes_precedence(self):
-        with tempfile.TemporaryDirectory() as root:
-            home = Path(root) / "home"
-            write_config(home, max_cache_bytes=4096)
             smaller = run_cache(home, "check-quota", "--size", "4095", "--json")
-            self.assert_quota_result(smaller, 0, True, 4095, 4096, "within-cache-limit")
-            rejected = run_cache(home, "check-quota", "--size", "4097", "--json")
-            self.assert_quota_result(rejected, 5, False, 4097, 4096, "single-file-exceeds-cache-limit")
+            equal = run_cache(home, "check-quota", "--size", "4096", "--json")
 
-            write_config(home, save_directory="~/Documents", max_cache_bytes=1)
-            boundary = run_cache(home, "check-quota", "--size", "999", "--json")
-            self.assertEqual(boundary.returncode, 2)
-            boundary_payload = json.loads(boundary.stdout)
-            self.assertEqual(set(boundary_payload), {"allowed", "size", "max", "reason"})
-            self.assertIsInstance(boundary_payload["allowed"], bool)
-            self.assertEqual(boundary_payload["size"], 999)
-            self.assertEqual(boundary_payload["max"], 1)
-            self.assertNotEqual(boundary_payload["reason"], "within-cache-limit")
-            self.assertNotEqual(boundary_payload["reason"], "single-file-exceeds-cache-limit")
+            self.assert_writer_would_save(
+                self.assert_quota_result(smaller, 0, True, True, 4095, 4096, "within-cache-limit"), True
+            )
+            self.assert_writer_would_save(
+                self.assert_quota_result(equal, 0, True, True, 4096, 4096, "within-cache-limit"), True
+            )
+            self.assertEqual(file_snapshot(home), before)
 
-            status = run_cache(home, "status", "--json")
-            self.assertEqual(status.returncode, 2)
-            self.assertFalse(json.loads(status.stdout)["boundary_ok"])
+    def test_qa2_cleanup_disabled_does_not_enforce_the_quota(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root) / "home"
+            images = write_config(home, max_cache_bytes=4096, cleanup_enabled=False)
+            images.mkdir()
+            before = file_snapshot(home)
 
-    def test_check_quota_uses_one_gib_default_when_max_is_missing(self):
+            result = run_cache(home, "check-quota", "--size", "4097", "--json")
+
+            payload = self.assert_quota_result(result, 0, True, False, 4097, 4096, "cleanup-disabled")
+            self.assert_writer_would_save(payload, True)
+            self.assertEqual(file_snapshot(home), before)
+
+    def test_qa3_single_file_over_quota_is_the_only_refusal(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root) / "home"
+            images = write_config(home, max_cache_bytes=4096)
+            images.mkdir()
+            before = file_snapshot(home)
+
+            result = run_cache(home, "check-quota", "--size", "4097", "--json")
+
+            payload = self.assert_quota_result(result, 5, False, True, 4097, 4096, "single-file-over-quota")
+            self.assert_writer_would_save(payload, False)
+            self.assertEqual(file_snapshot(home), before)
+
+    def test_qa3_default_one_gib_limit_applies_when_max_is_missing(self):
         with tempfile.TemporaryDirectory() as root:
             home = Path(root) / "home"
             write_config(home, max_cache_bytes=4096)
@@ -162,39 +193,61 @@ class CacheQuotaTests(unittest.TestCase):
             equal = run_cache(home, "check-quota", "--size", "1073741824", "--json")
             above = run_cache(home, "check-quota", "--size", "1073741825", "--json")
 
-            self.assert_quota_result(equal, 0, True, 1073741824, 1073741824, "within-cache-limit")
+            self.assert_quota_result(equal, 0, True, True, 1073741824, 1073741824, "within-cache-limit")
             self.assert_quota_result(
-                above, 5, False, 1073741825, 1073741824, "single-file-exceeds-cache-limit"
+                above, 5, False, True, 1073741825, 1073741824, "single-file-over-quota"
             )
 
-    def test_qa20_to_qa24_check_quota_matrix_has_exact_json_and_zero_side_effects(self):
+    def test_qa4_custom_save_directory_is_a_legitimate_unenforced_configuration(self):
         with tempfile.TemporaryDirectory() as root:
             home = Path(root) / "home"
-            images = write_config(home, max_cache_bytes=4096)
-            images.mkdir()
-            sentinel = images / "sentinel"
-            sentinel.write_text("unchanged")
+            documents = home / "Documents"
+            documents.mkdir(parents=True)
+            sentinel = documents / "sentinel.png"
+            png_file(sentinel, b"do not touch")
+            write_config(home, save_directory="~/Documents", max_cache_bytes=4096)
             before = file_snapshot(home)
 
-            smaller = run_cache(home, "check-quota", "--size", "4095", "--json")
-            equal = run_cache(home, "check-quota", "--size", "4096", "--json")
-            above = run_cache(home, "check-quota", "--size", "4097", "--json")
+            result = run_cache(home, "check-quota", "--size", "4097", "--json")
 
-            self.assert_quota_result(smaller, 0, True, 4095, 4096, "within-cache-limit")
-            self.assert_quota_result(equal, 0, True, 4096, 4096, "within-cache-limit")
-            self.assert_quota_result(above, 5, False, 4097, 4096, "single-file-exceeds-cache-limit")
+            payload = self.assert_quota_result(
+                result, 2, True, False, 4097, 4096, "boundary-not-cache-root"
+            )
+            self.assert_writer_would_save(payload, True)
+            self.assertEqual(sentinel.read_bytes(), b"\x89PNG\r\n\x1a\ndo not touch")
             self.assertEqual(file_snapshot(home), before)
 
-            write_config(home, save_directory="~/Documents", max_cache_bytes=4096)
-            boundary_before = file_snapshot(home)
-            boundary = run_cache(home, "check-quota", "--size", "999999", "--json")
-            payload = json.loads(boundary.stdout)
-            self.assertEqual(boundary.returncode, 2)
-            self.assertEqual(set(payload), {"allowed", "size", "max", "reason"})
-            self.assertIsInstance(payload["allowed"], bool)
-            self.assertEqual((payload["size"], payload["max"]), (999999, 4096))
-            self.assertNotIn("single-file-exceeds", payload["reason"])
-            self.assertEqual(file_snapshot(home), boundary_before)
+            status = run_cache(home, "status", "--json")
+            self.assertEqual(status.returncode, 2)
+            self.assertFalse(json.loads(status.stdout)["boundary_ok"])
+
+    def test_qa5_invalid_config_is_distinguishable_and_still_allows_saving(self):
+        cases = (
+            ("malformed-json", "{not json}"),
+            ("max-is-string", json.dumps({"paste_image": {"max_cache_bytes": "4096"}})),
+            ("max-is-zero", json.dumps({"paste_image": {"max_cache_bytes": 0}})),
+            ("max-is-negative", json.dumps({"paste_image": {"max_cache_bytes": -1}})),
+            ("cleanup-flag-not-bool", json.dumps({"paste_image": {"cleanup_enabled": "yes"}})),
+            ("paste-image-not-object", json.dumps({"paste_image": []})),
+        )
+        for label, document in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as root:
+                home = Path(root) / "home"
+                config_dir = home / ".config" / "paw"
+                (config_dir / "images").mkdir(parents=True)
+                (config_dir / "config.json").write_text(document)
+                before = file_snapshot(home)
+
+                result = run_cache(home, "check-quota", "--size", "4097", "--json")
+
+                payload = self.assert_quota_result(
+                    result, 2, True, False, 4097, 1073741824, "invalid-config"
+                )
+                self.assert_writer_would_save(payload, True)
+                self.assertIn("invalid config", payload["reason"])
+                self.assertNotEqual(payload["reason_code"], "boundary-not-cache-root")
+                self.assertGreater(payload["max"], 0)
+                self.assertEqual(file_snapshot(home), before)
 
 
 class CacheCleanTests(unittest.TestCase):

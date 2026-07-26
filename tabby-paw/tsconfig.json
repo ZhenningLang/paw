@@ -1,6 +1,7 @@
 {
   "compilerOptions": {
     "baseUrl": "src",
+    "types": ["node"],
     "module": "es2015",
     "moduleResolution": "node",
     "target": "es2016",
@@ -13,5 +14,5 @@
     "declarationDir": "dist",
     "lib": ["dom", "es2015", "es2017"]
   },
-  "exclude": ["node_modules", "dist"]
+  "exclude": ["node_modules", "dist", "dist-test", "tests"]
 }

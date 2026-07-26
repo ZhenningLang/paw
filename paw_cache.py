@@ -718,28 +718,70 @@ def command_clean(dry_run, exclude_file):
         bound_root.close()
 
 
+def quota_payload(allowed, enforced, size, maximum, reason_code, reason):
+    return {
+        "allowed": allowed,
+        "enforced": enforced,
+        "size": size,
+        "max": maximum,
+        "reason_code": reason_code,
+        "reason": reason,
+    }
+
+
 def quota_result(config, size):
+    """Answer one question for writers: may this file be saved? (K17)
+
+    `allowed` is the whole contract. It always agrees with the exit code — only 5
+    refuses — so a caller consumes the field directly and never reads "non-zero" as
+    "rejected". `enforced` says whether a quota applied at all, and `reason_code`
+    separates a legitimate custom directory from a broken config.
+    """
+    if not config.cleanup_enabled:
+        # Cleanup off means Paw will never reclaim space, so enforcing a quota here
+        # would leave the user with neither cleanup nor the ability to save.
+        return 0, quota_payload(
+            True,
+            False,
+            size,
+            config.max_cache_bytes,
+            "cleanup-disabled",
+            "cleanup is disabled by config; the cache quota is not enforced",
+        )
     bound_root = None
     try:
         bound_root = validate_boundary(config)
     except BoundaryError as error:
-        return 2, {"allowed": False, "size": size, "max": config.max_cache_bytes, "reason": str(error)}
+        # A custom save_directory is a legitimate configuration. Paw simply stops
+        # managing that directory; it must not stop the user from pasting into it.
+        return 2, quota_payload(
+            True,
+            False,
+            size,
+            config.max_cache_bytes,
+            "boundary-not-cache-root",
+            f"{error}; the cache quota is not enforced",
+        )
     finally:
         if bound_root is not None:
             bound_root.close()
     if size > config.max_cache_bytes:
-        return 5, {
-            "allowed": False,
-            "size": size,
-            "max": config.max_cache_bytes,
-            "reason": "single-file-exceeds-cache-limit",
-        }
-    return 0, {
-        "allowed": True,
-        "size": size,
-        "max": config.max_cache_bytes,
-        "reason": "within-cache-limit",
-    }
+        return 5, quota_payload(
+            False,
+            True,
+            size,
+            config.max_cache_bytes,
+            "single-file-over-quota",
+            "this single file is larger than the whole cache limit",
+        )
+    return 0, quota_payload(
+        True,
+        True,
+        size,
+        config.max_cache_bytes,
+        "within-cache-limit",
+        "size is within the cache limit",
+    )
 
 
 def command_check_quota(size, as_json):
@@ -747,13 +789,21 @@ def command_check_quota(size, as_json):
         config = load_config()
         exit_code, result = quota_result(config, size)
     except CacheError as error:
-        config = default_config()
+        # A malformed config is a user error, not a reason to block a paste. Report it
+        # under its own reason_code so `paw status` can surface it prominently.
         exit_code = 2
-        result = {"allowed": False, "size": size, "max": config.max_cache_bytes, "reason": str(error)}
+        result = quota_payload(
+            True,
+            False,
+            size,
+            default_config().max_cache_bytes,
+            "invalid-config",
+            str(error),
+        )
     if as_json:
         print(json.dumps(result, sort_keys=True))
     else:
-        print(result["reason"])
+        print(f"{result['reason_code']}: {result['reason']}")
     return exit_code
 
 

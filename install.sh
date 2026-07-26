@@ -10,12 +10,18 @@ echo
 mkdir -p "$CONFIG_DIR"
 
 # Copy all source files
-for f in paw_cli.py paw_segmenter.py paw.zsh paw.py paw-tmux-paste.sh; do
-    if [ -f "$SCRIPT_DIR/$f" ]; then
-        cp "$SCRIPT_DIR/$f" "$CONFIG_DIR/$f"
+# Every one of these ships from this repo. A missing source means a broken checkout, and
+# skipping it silently is how you end up with a writer that can never enforce its quota.
+for f in paw_cli.py paw_segmenter.py paw.zsh paw.py paw-tmux-paste.sh paw_cache.py; do
+    if [ ! -f "$SCRIPT_DIR/$f" ]; then
+        echo "[FAIL] required file missing from the source tree: $f" >&2
+        exit 1
     fi
+    cp "$SCRIPT_DIR/$f" "$CONFIG_DIR/$f"
 done
 chmod +x "$CONFIG_DIR/paw-tmux-paste.sh" 2>/dev/null || true
+# Every paste path calls the cache component after a successful save.
+chmod +x "$CONFIG_DIR/paw_cache.py" 2>/dev/null || true
 
 # Ensure venv exists (needed by CLI)
 if [ ! -d "$CONFIG_DIR/venv" ]; then
