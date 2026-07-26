@@ -10,6 +10,7 @@ import subprocess
 import os
 import json
 import logging
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -84,18 +85,25 @@ def save_clipboard_image(config):
     save_dir = os.path.expanduser(cfg.get("save_directory", "~/.config/paw/images"))
     os.makedirs(save_dir, exist_ok=True)
     filepath = os.path.join(save_dir, filename)
+    temp_png_path = None
+    temp_tiff_path = None
 
     try:
-        r = subprocess.run(["pngpaste", filepath], capture_output=True, timeout=10)
-        if r.returncode == 0 and os.path.exists(filepath):
+        temp_fd, temp_png_path = tempfile.mkstemp(prefix=".paw-tmp-", dir=save_dir)
+        os.close(temp_fd)
+        try:
+            r = subprocess.run(["pngpaste", temp_png_path], capture_output=True, timeout=10)
+        except FileNotFoundError:
+            r = None
+        if r is not None and r.returncode == 0 and os.path.exists(temp_png_path):
+            os.replace(temp_png_path, filepath)
+            temp_png_path = None
             return filepath
-    except FileNotFoundError:
-        pass
 
-    try:
-        tiff_path = filepath.replace(".png", ".tiff")
+        temp_fd, temp_tiff_path = tempfile.mkstemp(prefix=".paw-tmp-", dir=save_dir)
+        os.close(temp_fd)
         script = (
-            f'set theFile to POSIX file "{tiff_path}"\n'
+            f'set theFile to POSIX file "{temp_tiff_path}"\n'
             f'try\n'
             f'set theData to the clipboard as «class TIFF»\n'
             f'set fileRef to open for access theFile with write permission\n'
@@ -105,15 +113,28 @@ def save_clipboard_image(config):
             f'on error errMsg\nreturn "err: " & errMsg\nend try'
         )
         r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=10)
-        if "ok" in r.stdout:
-            subprocess.run(["sips", "-s", "format", "png", tiff_path, "--out", filepath],
-                           capture_output=True, timeout=10)
-            if os.path.exists(tiff_path):
-                os.remove(tiff_path)
-            if os.path.exists(filepath):
+        if r.returncode == 0 and "ok" in r.stdout:
+            converted = subprocess.run(
+                ["sips", "-s", "format", "png", temp_tiff_path, "--out", temp_png_path],
+                capture_output=True,
+                timeout=10,
+            )
+            if converted.returncode == 0 and os.path.exists(temp_png_path):
+                os.replace(temp_png_path, filepath)
+                temp_png_path = None
                 return filepath
     except Exception as e:
         logger.error(f"Save error: {e}")
+    finally:
+        for temp_path in (temp_tiff_path, temp_png_path):
+            if not temp_path:
+                continue
+            try:
+                os.unlink(temp_path)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                logger.error(f"Failed to remove temporary image: {e}")
     return None
 
 

@@ -103,6 +103,195 @@ class ImageWriteSafetyTests(unittest.TestCase):
             self.assertTrue(asyncio.run(module.send_text_to_session(session, "safe path with spaces.png")))
             self.assertEqual(session.sent, ["safe path with spaces.png"])
 
+    def test_tiff_fallback_uses_scoped_temp_file_when_directory_contains_png(self):
+        with tempfile.TemporaryDirectory() as root:
+            module = load_paw(Path(root))
+            save_dir = Path(root) / "my.png.cache"
+            calls = []
+
+            def run(command, **kwargs):
+                calls.append(command)
+                if command[0] == "pngpaste":
+                    Path(command[1]).write_bytes(b"partial")
+                    return types.SimpleNamespace(returncode=1, stdout="")
+                if command[0] == "osascript":
+                    self.assertIn(str(save_dir), command[2])
+                    self.assertNotIn("my.tiff.cache", command[2])
+                    return types.SimpleNamespace(returncode=0, stdout="ok")
+                if command[0] == "sips":
+                    self.assertTrue(Path(command[4]).name.startswith(".paw-tmp-"))
+                    self.assertFalse(Path(command[4]).name.endswith(".tiff"))
+                    Path(command[-1]).write_bytes(b"png")
+                    return types.SimpleNamespace(returncode=0, stdout="")
+                self.fail(f"unexpected command: {command}")
+
+            with mock.patch.object(module.subprocess, "run", side_effect=run):
+                result = module.save_clipboard_image(
+                    {"paste_image": {"save_directory": str(save_dir)}}
+                )
+
+            self.assertEqual(result, str(save_dir / Path(result).name))
+            self.assertTrue(Path(result).exists())
+            self.assertEqual(list(save_dir.glob(".paw-tmp-*")), [])
+            self.assertEqual(len(calls), 3)
+
+    def test_tiff_fallback_cleans_partial_output_and_temp_when_conversion_fails(self):
+        with tempfile.TemporaryDirectory() as root:
+            module = load_paw(Path(root))
+            save_dir = Path(root) / "images"
+            sentinel = save_dir / "keep.tiff"
+            save_dir.mkdir()
+            sentinel.write_text("do not touch")
+            final_path = save_dir / "20260101_000000.png"
+
+            def run(command, **kwargs):
+                if command[0] == "pngpaste":
+                    Path(command[1]).write_bytes(b"partial from pngpaste")
+                    return types.SimpleNamespace(returncode=1, stdout="")
+                if command[0] == "osascript":
+                    return types.SimpleNamespace(returncode=0, stdout="ok")
+                if command[0] == "sips":
+                    Path(command[-1]).write_bytes(b"partial from sips")
+                    return types.SimpleNamespace(returncode=1, stdout="")
+                self.fail(f"unexpected command: {command}")
+
+            with mock.patch.object(module.subprocess, "run", side_effect=run):
+                self.assertIsNone(
+                    module.save_clipboard_image(
+                        {"paste_image": {"save_directory": str(save_dir)}}
+                    )
+                )
+
+            self.assertFalse(final_path.exists())
+            self.assertEqual(list(save_dir.glob(".paw-tmp-*")), [])
+            self.assertEqual(sentinel.read_text(), "do not touch")
+
+    def test_tiff_fallback_failure_does_not_remove_preexisting_final_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            module = load_paw(Path(root))
+            save_dir = Path(root) / "images"
+            save_dir.mkdir()
+            existing = save_dir / "20260101_000000.png"
+            existing.write_bytes(b"existing")
+
+            def run(command, **kwargs):
+                if command[0] == "pngpaste":
+                    return types.SimpleNamespace(returncode=1, stdout="")
+                if command[0] == "osascript":
+                    return types.SimpleNamespace(returncode=0, stdout="ok")
+                if command[0] == "sips":
+                    return types.SimpleNamespace(returncode=1, stdout="")
+                self.fail(f"unexpected command: {command}")
+
+            with mock.patch.object(module, "datetime") as now, mock.patch.object(
+                module.subprocess, "run", side_effect=run
+            ):
+                now.now.return_value.strftime.return_value = "20260101_000000"
+                self.assertIsNone(
+                    module.save_clipboard_image(
+                        {"paste_image": {"save_directory": str(save_dir)}}
+                    )
+                )
+
+            self.assertEqual(existing.read_bytes(), b"existing")
+
+    def test_pngpaste_timeout_cleans_partial_output_and_returns_none(self):
+        with tempfile.TemporaryDirectory() as root:
+            module = load_paw(Path(root))
+            save_dir = Path(root) / "images"
+            save_dir.mkdir()
+            final_path = save_dir / "20260101_000000.png"
+
+            def run(command, **kwargs):
+                if command[0] == "pngpaste":
+                    Path(command[1]).write_bytes(b"partial")
+                    raise module.subprocess.TimeoutExpired(command, 10)
+                self.fail(f"unexpected fallback command: {command}")
+
+            with mock.patch.object(module, "datetime") as now, mock.patch.object(
+                module.subprocess, "run", side_effect=run
+            ), mock.patch.object(module.logger, "error") as error:
+                now.now.return_value.strftime.return_value = "20260101_000000"
+                self.assertIsNone(
+                    module.save_clipboard_image(
+                        {"paste_image": {"save_directory": str(save_dir)}}
+                    )
+                )
+
+            self.assertFalse(final_path.exists())
+            error.assert_called()
+
+    def test_tiff_fallback_handles_osascript_failure_and_unique_temps(self):
+        with tempfile.TemporaryDirectory() as root:
+            module = load_paw(Path(root))
+            save_dir = Path(root) / "images"
+            save_dir.mkdir()
+            observed_temp_paths = []
+
+            def run(command, **kwargs):
+                if command[0] == "pngpaste":
+                    return types.SimpleNamespace(returncode=1, stdout="")
+                if command[0] == "osascript":
+                    observed_temp_paths.append(command[2].split('POSIX file "')[1].split('"')[0])
+                    return types.SimpleNamespace(returncode=1, stdout="err: no TIFF")
+                self.fail(f"unexpected command: {command}")
+
+            with mock.patch.object(module.subprocess, "run", side_effect=run):
+                self.assertIsNone(module.save_clipboard_image({"paste_image": {"save_directory": str(save_dir)}}))
+                self.assertIsNone(module.save_clipboard_image({"paste_image": {"save_directory": str(save_dir)}}))
+
+            self.assertEqual(len(observed_temp_paths), 2)
+            self.assertNotEqual(*observed_temp_paths)
+            self.assertEqual(list(save_dir.glob(".paw-tmp-*")), [])
+
+    def test_tiff_fallback_cleans_transaction_files_when_sips_raises(self):
+        with tempfile.TemporaryDirectory() as root:
+            module = load_paw(Path(root))
+            save_dir = Path(root) / "images"
+            save_dir.mkdir()
+
+            def run(command, **kwargs):
+                if command[0] == "pngpaste":
+                    return types.SimpleNamespace(returncode=1, stdout="")
+                if command[0] == "osascript":
+                    return types.SimpleNamespace(returncode=0, stdout="ok")
+                if command[0] == "sips":
+                    raise module.subprocess.TimeoutExpired(command, 10)
+                self.fail(f"unexpected command: {command}")
+
+            with mock.patch.object(module, "datetime") as now, mock.patch.object(
+                module.subprocess, "run", side_effect=run
+            ):
+                now.now.return_value.strftime.return_value = "20260101_000000"
+                self.assertIsNone(module.save_clipboard_image({"paste_image": {"save_directory": str(save_dir)}}))
+
+            self.assertEqual(list(save_dir.glob(".paw-tmp-*")), [])
+
+    def test_tiff_failure_leaves_another_writer_final_file_untouched(self):
+        with tempfile.TemporaryDirectory() as root:
+            module = load_paw(Path(root))
+            save_dir = Path(root) / "images"
+            save_dir.mkdir()
+            final_path = save_dir / "20260101_000000.png"
+
+            def run(command, **kwargs):
+                if command[0] == "pngpaste":
+                    return types.SimpleNamespace(returncode=1, stdout="")
+                if command[0] == "osascript":
+                    # Model a concurrent writer that publishes the same second's final name.
+                    final_path.write_bytes(b"other writer output")
+                    return types.SimpleNamespace(returncode=1, stdout="err: no TIFF")
+                self.fail(f"unexpected command: {command}")
+
+            with mock.patch.object(module, "datetime") as now, mock.patch.object(
+                module.subprocess, "run", side_effect=run
+            ):
+                now.now.return_value.strftime.return_value = "20260101_000000"
+                self.assertIsNone(module.save_clipboard_image({"paste_image": {"save_directory": str(save_dir)}}))
+
+            self.assertEqual(final_path.read_bytes(), b"other writer output")
+            self.assertEqual(list(save_dir.glob(".paw-tmp-*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

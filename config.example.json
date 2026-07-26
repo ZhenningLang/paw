@@ -7,6 +7,8 @@
     "paste_image": {
         "save_directory": "~/.config/paw/images",
         "filename_format": "%Y%m%d_%H%M%S",
-        "output_format": "{path}"
+        "output_format": "{path}",
+        "max_cache_bytes": 1073741824,
+        "cleanup_enabled": true
     }
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Paw CLI - Terminal Text Enhancement Manager
-Usage: paw [status|diagnose|daemon start|stop|restart]
+Usage: paw [status|diagnose|daemon start|stop|restart|cache status|cache clean --dry-run]
 """
 
 import os
@@ -901,10 +901,20 @@ def build_features():
     ]
 
 def main():
+    args = sys.argv[1:]
+    if args and args[0] == "cache":
+        if len(args) < 2 or args[1] not in {"status", "clean"}:
+            print("Usage: paw cache status [--json] | paw cache clean --dry-run", file=sys.stderr)
+            return 1
+        cache_script = REPO_DIR / "paw_cache.py"
+        if not cache_script.is_file():
+            print("Paw cache component is not installed", file=sys.stderr)
+            return 1
+        result = subprocess.run([sys.executable, str(cache_script), *args[1:]])
+        return result.returncode
+
     env = detect_env()
     features = build_features()
-
-    args = sys.argv[1:]
 
     if not args:
         interactive(features, env)
@@ -935,7 +945,7 @@ def main():
         else:
             print(f"Unknown daemon command: {sub}")
     else:
-        print(f"Usage: paw [status|diagnose|daemon start|stop|restart]")
+        print(f"Usage: paw [status|diagnose|daemon start|stop|restart|cache status|cache clean --dry-run]")
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main() or 0)
