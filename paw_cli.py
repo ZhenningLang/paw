@@ -12,6 +12,9 @@ import socket
 import platform
 import subprocess
 import plistlib
+import stat
+import tempfile
+import time
 from pathlib import Path
 
 VERSION = "0.1.0"
@@ -197,6 +200,102 @@ def _iterm2_api_enabled():
     )
     return r.stdout.strip() == "1"
 
+
+def _prune_paw_backups(logical_path):
+    prefix = f"{logical_path.name}.paw-backup-"
+    backups = []
+    try:
+        entries = logical_path.parent.iterdir()
+    except FileNotFoundError:
+        return
+    for entry in entries:
+        if not entry.name.startswith(prefix):
+            continue
+        try:
+            if stat.S_ISREG(entry.lstat().st_mode):
+                backups.append(entry)
+        except FileNotFoundError:
+            continue
+    for backup in sorted(backups, key=lambda item: item.name)[:-3]:
+        try:
+            backup.unlink()
+        except FileNotFoundError:
+            continue
+
+
+def _create_paw_backup(logical_path, content, mode=None):
+    timestamp = time.time_ns()
+    while True:
+        backup = logical_path.parent / f"{logical_path.name}.paw-backup-{timestamp}"
+        try:
+            with open(backup, "xb") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if mode is not None:
+                os.chmod(backup, stat.S_IMODE(mode))
+            return backup
+        except FileExistsError:
+            timestamp += 1
+
+
+def _backup_and_atomic_replace(logical_path, content, validator=None):
+    """Replace the symlink target atomically after preserving a logical-path backup."""
+    logical_path = Path(logical_path)
+    real_target = Path(os.path.realpath(logical_path))
+    original_stat = None
+    original_content = None
+    if real_target.exists():
+        original_stat = real_target.stat()
+        original_content = real_target.read_bytes()
+        _create_paw_backup(logical_path, original_content, original_stat.st_mode)
+
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", prefix=f".{logical_path.name}.paw-", dir=real_target.parent, delete=False
+        ) as handle:
+            temp_path = Path(handle.name)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        if original_stat is not None:
+            os.chmod(temp_path, stat.S_IMODE(original_stat.st_mode))
+            os.chown(temp_path, original_stat.st_uid, original_stat.st_gid)
+        if validator is not None:
+            validator(temp_path)
+
+        os.replace(temp_path, real_target)
+        temp_path = None
+        if validator is not None:
+            validator(real_target)
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink()
+            except FileNotFoundError:
+                pass
+        _prune_paw_backups(logical_path)
+
+
+def _replace_text_config(logical_path, content):
+    _backup_and_atomic_replace(logical_path, content.encode())
+
+
+def _replace_plist_config(data, expected_profiles):
+    def validate(path):
+        with open(path, "rb") as handle:
+            parsed = plistlib.load(handle)
+        if len(parsed.get("New Bookmarks", [])) != expected_profiles:
+            raise ValueError("plist profile count changed")
+
+    _backup_and_atomic_replace(
+        ITERM2_PLIST,
+        plistlib.dumps(data, fmt=plistlib.FMT_BINARY),
+        validator=validate,
+    )
+
 # ── Enable functions ────────────────────────────────────────────────
 
 def _ensure_venv():
@@ -232,8 +331,11 @@ def _copy_zsh_widget():
 def _add_to_zshrc():
     if _zshrc_has_paw():
         return
-    with open(ZSHRC, "a") as f:
-        f.write(f'\n# Paw - Terminal Text Enhancement\nsource "{ZSH_WIDGET_PATH}"\n')
+    current = ZSHRC.read_text() if ZSHRC.exists() else ""
+    _replace_text_config(
+        ZSHRC,
+        current + f'\n# Paw - Terminal Text Enhancement\nsource "{ZSH_WIDGET_PATH}"\n',
+    )
     print(f"  {ok('added to ~/.zshrc')}")
 
 def _remove_from_zshrc():
@@ -251,8 +353,10 @@ def _remove_from_zshrc():
             continue
         skip_next = False
         new.append(line)
-    ZSHRC.write_text("".join(new))
-    print(f"  {ok('removed from ~/.zshrc')}")
+    updated = "".join(new)
+    if updated != "".join(lines):
+        _replace_text_config(ZSHRC, updated)
+        print(f"  {ok('removed from ~/.zshrc')}")
 
 def daemon_start():
     pid = _daemon_pid()
@@ -354,21 +458,23 @@ def enable_cmd_z():
     KEY = "0x7a-0x100000-0x6"
     MAPPING = {"Action": 11, "Text": "0x1f", "Version": 2, "Apply Mode": 0, "Escaping": 2}
     changed = False
+    added_profiles = []
+    expected_profiles = len(data.get("New Bookmarks", []))
 
     for b in data.get("New Bookmarks", []):
         km = b.setdefault("Keyboard Map", {})
         if KEY not in km:
             km[KEY] = MAPPING
             changed = True
-            name = b.get("Name", "?")
-            print(f"  {ok('added to profile \"' + name + '\"')}")
+            added_profiles.append(b.get("Name", "?"))
         else:
             name = b.get("Name", "?")
-            print(f"  {dim('already mapped in \"' + name + '\"')}")
+            print("  " + dim('already mapped in "' + name + '"'))
 
     if changed:
-        with open(ITERM2_PLIST, "wb") as f:
-            plistlib.dump(data, f, fmt=plistlib.FMT_BINARY)
+        _replace_plist_config(data, expected_profiles)
+        for name in added_profiles:
+            print("  " + ok('added to profile "' + name + '"'))
 
 def disable_cmd_z():
     try:
@@ -380,17 +486,19 @@ def disable_cmd_z():
 
     KEY = "0x7a-0x100000-0x6"
     changed = False
+    removed_profiles = []
+    expected_profiles = len(data.get("New Bookmarks", []))
     for b in data.get("New Bookmarks", []):
         km = b.get("Keyboard Map", {})
         if KEY in km:
             del km[KEY]
             changed = True
-            name = b.get("Name", "?")
-            print(f"  {ok('removed from profile \"' + name + '\"')}")
+            removed_profiles.append(b.get("Name", "?"))
 
     if changed:
-        with open(ITERM2_PLIST, "wb") as f:
-            plistlib.dump(data, f, fmt=plistlib.FMT_BINARY)
+        _replace_plist_config(data, expected_profiles)
+        for name in removed_profiles:
+            print("  " + ok('removed from profile "' + name + '"'))
 
 # ── Tabby plugin ────────────────────────────────────────────────────
 
@@ -479,8 +587,11 @@ def enable_tmux_paw():
         return
 
     if not _tmux_conf_has_paw():
-        with open(TMUX_CONF, "a") as f:
-            f.write(f'\n# Paw - clipboard image paste\n{TMUX_BINDING_LINE}\n')
+        current = TMUX_CONF.read_text() if TMUX_CONF.exists() else ""
+        _replace_text_config(
+            TMUX_CONF,
+            current + f'\n# Paw - clipboard image paste\n{TMUX_BINDING_LINE}\n',
+        )
         print(f"  {ok('added to ~/.tmux.conf')}")
     else:
         print(f"  {dim('already in ~/.tmux.conf')}")
@@ -505,8 +616,10 @@ def disable_tmux_paw():
                 continue
             skip_next = False
             new.append(line)
-        TMUX_CONF.write_text("".join(new))
-        print(f"  {ok('removed from ~/.tmux.conf')}")
+        updated = "".join(new)
+        if updated != "".join(lines):
+            _replace_text_config(TMUX_CONF, updated)
+            print(f"  {ok('removed from ~/.tmux.conf')}")
     print(f"  {ok('tmux paste script removed')}")
 
 # ── Diagnose ────────────────────────────────────────────────────────
@@ -617,9 +730,9 @@ def diagnose(env):
             for b in data.get("New Bookmarks", []):
                 name = b.get("Name", "?")
                 if KEY in b.get("Keyboard Map", {}):
-                    print(f"  {ok(f'profile \"{name}\": mapped')}")
+                    print("  " + ok(f'profile "{name}": mapped'))
                 else:
-                    print(f"  {fail(f'profile \"{name}\": not mapped')}")
+                    print("  " + fail(f'profile "{name}": not mapped'))
                     unmapped.append(name)
             if unmapped and _prompt("Fix: add mapping to unmapped profiles?"):
                 enable_cmd_z()
@@ -651,8 +764,11 @@ def diagnose(env):
             print(f"  {ok('tmux.conf binding') if conf_ok else fail('not in .tmux.conf')}")
             if not conf_ok and _prompt("Fix: add binding to .tmux.conf?"):
                 if not _tmux_conf_has_paw():
-                    with open(TMUX_CONF, "a") as f:
-                        f.write(f'\n# Paw - clipboard image paste\n{TMUX_BINDING_LINE}\n')
+                    current = TMUX_CONF.read_text() if TMUX_CONF.exists() else ""
+                    _replace_text_config(
+                        TMUX_CONF,
+                        current + f'\n# Paw - clipboard image paste\n{TMUX_BINDING_LINE}\n',
+                    )
                 print(f"  {ok('added to ~/.tmux.conf')}")
                 fixed += 1
         pngpaste_ok = shutil.which("pngpaste") is not None

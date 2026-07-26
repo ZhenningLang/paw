@@ -10,11 +10,12 @@ pass() {
 }
 
 run_isolated() {
-    local test_home mock_prelude calls_file tmux_calls_file
+    local test_home mock_prelude calls_file tmux_calls_file rm_calls_file
     test_home="$(mktemp -d)"
     mock_prelude="$(mktemp)"
     calls_file="$(mktemp)"
     tmux_calls_file="$(mktemp)"
+    rm_calls_file="$(mktemp)"
 
     # Every production external entry point is mocked before each test body runs.
     # Unconfigured calls fail after recording, so a branch regression cannot reach host tools.
@@ -72,6 +73,9 @@ command() {
     if [ "$#" -eq 2 ] && [ "$1" = "-v" ] && [ "$2" = "pngpaste" ] && [ "${MOCK_PNGPASTE_AVAILABLE:-0}" = "1" ]; then
         return 0
     fi
+    if [ "$#" -eq 2 ] && [ "$1" = "-v" ] && [ "$2" = "python3" ]; then
+        return 0
+    fi
     return 1
 }
 
@@ -104,6 +108,14 @@ pngpaste() {
                 ;;
             partial-fail)
                 : > "$1"
+                return 1
+                ;;
+            symlink-fail)
+                ln -s "$MOCK_PARTIAL_TARGET" "$1"
+                return 1
+                ;;
+            directory-fail)
+                mkdir "$1"
                 return 1
                 ;;
         esac
@@ -158,17 +170,34 @@ tmux() {
 
     return 1
 }
+
+rm() {
+    record_call rm
+    printf '%s\n' "$*" >> "$MOCK_RM_CALLS_FILE"
+    /bin/rm "$@"
+}
+
+assert_rm_calls() {
+    local expected="$1" actual="" call
+    while IFS= read -r call; do
+        actual="${actual}${actual:+ }${call}"
+    done < "$MOCK_RM_CALLS_FILE"
+    if [ "$actual" != "$expected" ]; then
+        printf 'unexpected rm calls: got "%s", expected "%s"\n' "$actual" "$expected" >&2
+        return 1
+    fi
+}
 EOF
 
-    if ! HOME="$test_home" SCRIPT_PATH="$SCRIPT_PATH" MOCK_CALLS_FILE="$calls_file" MOCK_TMUX_CALLS_FILE="$tmux_calls_file" BASH_ENV="$mock_prelude" bash -s; then
+    if ! HOME="$test_home" SCRIPT_PATH="$SCRIPT_PATH" MOCK_CALLS_FILE="$calls_file" MOCK_TMUX_CALLS_FILE="$tmux_calls_file" MOCK_RM_CALLS_FILE="$rm_calls_file" BASH_ENV="$mock_prelude" bash -s; then
         rm -f "$mock_prelude"
-        rm -f "$calls_file" "$tmux_calls_file"
+        rm -f "$calls_file" "$tmux_calls_file" "$rm_calls_file"
         rm -rf "$test_home"
         return 1
     fi
 
     rm -f "$mock_prelude"
-    rm -f "$calls_file" "$tmux_calls_file"
+    rm -f "$calls_file" "$tmux_calls_file" "$rm_calls_file"
     rm -rf "$test_home"
 }
 
@@ -206,7 +235,7 @@ assert_call_count date 1
 EOF
 }
 
-test_paste_text_falls_back_to_send_keys_when_paste_buffer_fails() {
+test_paste_text_fails_closed_when_paste_buffer_fails() {
     run_isolated <<'EOF'
 expected="fallback text"
 MOCK_PBPASTE_SET=1
@@ -215,22 +244,178 @@ MOCK_EXPECT_SET_BUFFER_SET=1
 MOCK_EXPECT_SET_BUFFER="$expected"
 MOCK_EXPECT_PASTE_BUFFER=1
 MOCK_PASTE_BUFFER_STATUS=1
-MOCK_EXPECT_SEND_KEYS_SET=1
-MOCK_EXPECT_SEND_KEYS="$expected"
-MOCK_LOG_TIMESTAMP_SET=1
+    MOCK_LOG_TIMESTAMP_SET=1
 
 export PAW_TMUX_PASTE_SOURCE_ONLY=1
 source "$SCRIPT_PATH"
-paste_text
+    if paste_text; then
+        printf 'paste_text unexpectedly succeeded\n' >&2
+        exit 1
+    fi
 
-assert_tmux_calls "set-buffer paste-buffer send-keys"
+    assert_tmux_calls "set-buffer paste-buffer"
 assert_call_count command 0
 assert_call_count osascript 0
 assert_call_count pngpaste 0
 assert_call_count pbpaste 1
-assert_call_count tmux 3
-assert_call_count date 1
+    assert_call_count tmux 2
+    assert_call_count date 1
+    grep -F "tmux paste-buffer failed; refusing to send text" "$PAW_LOG_FILE"
 EOF
+}
+
+test_send_text_rejects_newline() {
+    run_isolated <<'EOF'
+MOCK_LOG_TIMESTAMP_SET=1
+
+export PAW_TMUX_PASTE_SOURCE_ONLY=1
+source "$SCRIPT_PATH"
+if send_text_to_tmux $'first\nsecond'; then
+    printf 'send_text_to_tmux unexpectedly succeeded\n' >&2
+    exit 1
+fi
+
+assert_tmux_calls ""
+assert_call_count tmux 0
+grep -F "Refusing to send text containing a newline" "$PAW_LOG_FILE"
+EOF
+}
+
+test_malicious_config_is_not_evaluated() {
+    run_isolated <<'EOF'
+cat > "$HOME/.config/paw/config.json" <<'JSON'
+{"paste_image":{"save_directory":"/tmp/x\"; touch $HOME/PWNED; echo \""}}
+JSON
+
+export PAW_TMUX_PASTE_SOURCE_ONLY=1
+source "$SCRIPT_PATH"
+
+[ ! -e "$HOME/PWNED" ]
+[ "$SAVE_DIR" = '/tmp/x"; touch $HOME/PWNED; echo "' ]
+EOF
+}
+
+test_invalid_config_uses_defaults_with_log() {
+    run_isolated <<'EOF'
+printf '{not json}\n' > "$HOME/.config/paw/config.json"
+MOCK_LOG_TIMESTAMP_SET=1
+
+export PAW_TMUX_PASTE_SOURCE_ONLY=1
+source "$SCRIPT_PATH"
+
+[ "$SAVE_DIR" = "$HOME/.config/paw/images" ]
+[ "$FILENAME_FORMAT" = "%Y%m%d_%H%M%S" ]
+grep -F "Invalid config; using defaults" "$PAW_LOG_FILE"
+EOF
+}
+
+test_invalid_filename_formats_are_rejected_before_save() {
+    local config_json
+    for config_json in \
+        '{"paste_image":{"filename_format":"nested/%Y"}}' \
+        '{"paste_image":{"filename_format":"../%Y"}}' \
+        '{"paste_image":{"filename_format":"line\n%Y"}}' \
+        '{"paste_image":{"filename_format":"nul\u0000%Y"}}'
+    do
+        run_isolated <<EOF
+mkdir -p "\$HOME/.config/paw"
+printf '%s\n' '$config_json' > "\$HOME/.config/paw/config.json"
+MOCK_PNGPASTE_AVAILABLE=1
+MOCK_FURL_INFO_SET=1
+MOCK_FURL_INFO="no"
+MOCK_IMAGE_PROBE=1
+MOCK_LOG_TIMESTAMP_SET=1
+
+export PAW_TMUX_PASTE_SOURCE_ONLY=1
+source "\$SCRIPT_PATH"
+if main; then
+    printf 'main unexpectedly succeeded for invalid filename_format\n' >&2
+    exit 1
+fi
+
+assert_call_count pngpaste 1
+assert_call_count rm 0
+assert_tmux_calls ""
+grep -F "Invalid filename_format; refusing image write" "\$PAW_LOG_FILE"
+EOF
+    done
+}
+
+test_failed_image_cleanup_skips_symlink_and_directory() {
+    local image_save
+    for image_save in symlink-fail directory-fail; do
+        run_isolated <<EOF
+filename="20260726_115100.png"
+expected_path="\$HOME/.config/paw/images/\$filename"
+sentinel="\$HOME/sentinel"
+printf 'keep' > "\$sentinel"
+MOCK_PNGPASTE_AVAILABLE=1
+MOCK_FURL_INFO_SET=1
+MOCK_FURL_INFO="no"
+MOCK_IMAGE_PROBE=1
+MOCK_IMAGE_SAVE="$image_save"
+MOCK_PARTIAL_TARGET="\$sentinel"
+MOCK_EXPECTED_FILEPATH="\$expected_path"
+MOCK_TIMESTAMP_SET=1
+MOCK_TIMESTAMP="20260726_115100"
+MOCK_PBPASTE_SET=1
+MOCK_PBPASTE_TEXT="fallback"
+MOCK_EXPECT_SET_BUFFER_SET=1
+MOCK_EXPECT_SET_BUFFER="fallback"
+MOCK_EXPECT_PASTE_BUFFER=1
+MOCK_LOG_TIMESTAMP_SET=1
+
+export PAW_TMUX_PASTE_SOURCE_ONLY=1
+source "\$SCRIPT_PATH"
+main
+
+[ -e "\$expected_path" ]
+[ "\$(cat "\$sentinel")" = "keep" ]
+assert_call_count rm 0
+grep -F "target is not a regular file" "\$PAW_LOG_FILE"
+EOF
+    done
+}
+
+test_failed_image_cleanup_rejects_custom_and_symlink_roots() {
+    local root_kind
+    for root_kind in custom symlink; do
+        run_isolated <<EOF
+target_root="\$HOME/custom-root"
+mkdir -p "\$target_root"
+if [ "$root_kind" = symlink ]; then
+    ln -s "\$target_root" "\$HOME/cache-root"
+    configured_root="\$HOME/cache-root"
+else
+    configured_root="\$target_root"
+fi
+printf '{"paste_image":{"save_directory":"%s"}}\n' "\$configured_root" > "\$HOME/.config/paw/config.json"
+filename="20260726_115100.png"
+expected_path="\$configured_root/\$filename"
+MOCK_PNGPASTE_AVAILABLE=1
+MOCK_FURL_INFO_SET=1
+MOCK_FURL_INFO="no"
+MOCK_IMAGE_PROBE=1
+MOCK_IMAGE_SAVE=partial-fail
+MOCK_EXPECTED_FILEPATH="\$expected_path"
+MOCK_TIMESTAMP_SET=1
+MOCK_TIMESTAMP="20260726_115100"
+MOCK_PBPASTE_SET=1
+MOCK_PBPASTE_TEXT="fallback"
+MOCK_EXPECT_SET_BUFFER_SET=1
+MOCK_EXPECT_SET_BUFFER="fallback"
+MOCK_EXPECT_PASTE_BUFFER=1
+MOCK_LOG_TIMESTAMP_SET=1
+
+export PAW_TMUX_PASTE_SOURCE_ONLY=1
+source "\$SCRIPT_PATH"
+main
+
+[ -f "\$expected_path" ]
+assert_call_count rm 0
+grep -F "cache boundary rejected" "\$PAW_LOG_FILE"
+EOF
+    done
 }
 
 test_paste_text_skips_tmux_when_clipboard_is_empty() {
@@ -377,7 +562,7 @@ test_failed_image_save_cleans_up_and_falls_back() {
     run_isolated <<'EOF'
 filename="20260726_115100.png"
 expected_path="$HOME/.config/paw/images/$filename"
-sentinel="$HOME/.config/paw/images/keep.txt"
+    sentinel="$HOME/.config/paw/images/keep.txt"
 fallback_text="fallback clipboard text"
 MOCK_PNGPASTE_AVAILABLE=1
 MOCK_FURL_INFO_SET=1
@@ -396,13 +581,17 @@ MOCK_LOG_TIMESTAMP_SET=1
 
 export PAW_TMUX_PASTE_SOURCE_ONLY=1
 source "$SCRIPT_PATH"
-mkdir -p "$SAVE_DIR"
-: > "$sentinel"
-main
+    mkdir -p "$SAVE_DIR"
+    printf 'sentinel content' > "$sentinel"
+    sentinel_inode="$(stat -f %i "$sentinel")"
+    main
 
-[ ! -e "$expected_path" ]
-[ -f "$sentinel" ]
-assert_tmux_calls "set-buffer paste-buffer"
+    [ ! -e "$expected_path" ]
+    [ -f "$sentinel" ]
+    [ "$(stat -f %i "$sentinel")" = "$sentinel_inode" ]
+    [ "$(cat "$sentinel")" = "sentinel content" ]
+    assert_rm_calls "-f -- $expected_path"
+    assert_tmux_calls "set-buffer paste-buffer"
 assert_call_count command 1
 assert_call_count osascript 1
 assert_call_count pngpaste 2
@@ -424,7 +613,13 @@ run_test() {
 }
 
 run_test test_paste_text_uses_tmux_buffer "plain text uses tmux buffer"
-run_test test_paste_text_falls_back_to_send_keys_when_paste_buffer_fails "plain text falls back to send-keys"
+run_test test_paste_text_fails_closed_when_paste_buffer_fails "plain text fails closed when paste-buffer fails"
+run_test test_send_text_rejects_newline "send-keys rejects newline text"
+run_test test_malicious_config_is_not_evaluated "malicious config is not evaluated"
+run_test test_invalid_config_uses_defaults_with_log "invalid config uses defaults with log"
+run_test test_invalid_filename_formats_are_rejected_before_save "invalid filename formats are rejected before save"
+run_test test_failed_image_cleanup_skips_symlink_and_directory "failed image cleanup skips symlink and directory"
+run_test test_failed_image_cleanup_rejects_custom_and_symlink_roots "failed image cleanup rejects unsafe roots"
 run_test test_paste_text_skips_tmux_when_clipboard_is_empty "empty clipboard is a no-op"
 run_test test_pngpaste_missing_falls_back_to_text "pngpaste missing falls back to text"
 run_test test_finder_file_path_is_sent "Finder file path is sent"

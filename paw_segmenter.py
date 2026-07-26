@@ -150,7 +150,7 @@ def prev_word(text, pos):
 
 def handle_request(data):
     try:
-        parts = data.strip().split("\t")
+        parts = data.rstrip("\n").split("\t")
         if len(parts) != 3:
             return "error: expected text\\tposition\\taction"
         text, pos_str, action = parts

@@ -68,10 +68,21 @@ def has_clipboard_image():
 
 def save_clipboard_image(config):
     cfg = config.get("paste_image", {})
+    filename_format = cfg.get("filename_format", "%Y%m%d_%H%M%S")
+    if (
+        not isinstance(filename_format, str)
+        or any(value in filename_format for value in ("/", "..", "\n", "\0"))
+    ):
+        logger.error("Invalid filename_format; refusing to save clipboard image")
+        return None
+
+    filename = datetime.now().strftime(filename_format) + ".png"
+    if any(value in filename for value in ("/", "..", "\n", "\0")):
+        logger.error("Invalid generated filename; refusing to save clipboard image")
+        return None
+
     save_dir = os.path.expanduser(cfg.get("save_directory", "~/.config/paw/images"))
     os.makedirs(save_dir, exist_ok=True)
-
-    filename = datetime.now().strftime(cfg.get("filename_format", "%Y%m%d_%H%M%S")) + ".png"
     filepath = os.path.join(save_dir, filename)
 
     try:
@@ -106,6 +117,14 @@ def save_clipboard_image(config):
     return None
 
 
+async def send_text_to_session(session, text):
+    if "\n" in text:
+        logger.error("Refusing to send text containing a newline")
+        return False
+    await session.async_send_text(text)
+    return True
+
+
 async def handle_paste(session, config):
     if has_clipboard_image():
         filepath = save_clipboard_image(config)
@@ -117,12 +136,12 @@ async def handle_paste(session, config):
                 dir=os.path.dirname(filepath),
             )
             logger.info(f"Pasted image: {output}")
-            await session.async_send_text(output)
+            await send_text_to_session(session, output)
             return
     try:
         r = subprocess.run(["pbpaste"], capture_output=True, text=True, timeout=2)
         if r.stdout:
-            await session.async_send_text(r.stdout)
+            await send_text_to_session(session, r.stdout)
     except Exception as e:
         logger.error(f"Text paste error: {e}")
 
