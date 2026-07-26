@@ -11,3 +11,7 @@ venv/
 *.swp
 *.swo
 node_modules/
+.agent-state/
+.long-loop/
+memory/
+memory_telemetry.jsonl

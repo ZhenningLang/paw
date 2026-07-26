@@ -35,65 +35,84 @@ log() {
     echo "$(date '+%Y-%m-%d %H:%M:%S') [tmux-paste] $*" >> "$PAW_LOG_FILE" 2>/dev/null || true
 }
 
+trap 'log "Unexpected failure at line $LINENO: $BASH_COMMAND"' ERR
+
+send_text_to_tmux() {
+    local text="$1"
+    tmux send-keys -l -- "$text"
+}
+
 paste_text() {
     local text
     text="$(pbpaste 2>/dev/null)" || true
-    if [ -n "$text" ]; then
-        tmux set-buffer -- "$text"
-        tmux paste-buffer -dp
+    if [ -z "$text" ]; then
+        return 0
     fi
+
+    if tmux set-buffer -- "$text" && tmux paste-buffer -dp; then
+        return 0
+    fi
+
+    log "tmux paste-buffer failed, falling back to send-keys"
+    send_text_to_tmux "$text"
 }
 
-if ! command -v pngpaste &>/dev/null; then
-    log "pngpaste not found, falling back to text paste"
-    paste_text
-    exit 0
-fi
+main() {
+    if ! command -v pngpaste &>/dev/null; then
+        log "pngpaste not found, falling back to text paste"
+        paste_text
+        return 0
+    fi
 
-# Check if clipboard contains a file reference (e.g. file copied in Finder)
-# Must come before pngpaste check, because Finder also puts the file icon
-# as an image into the clipboard.
-# Use "clipboard info" to verify the type exists, not coercion which can
-# convert plain text into a bogus file URL.
-has_file=$(osascript -e 'try
+    # Check if clipboard contains a file reference (e.g. file copied in Finder)
+    # Must come before pngpaste check, because Finder also puts the file icon
+    # as an image into the clipboard.
+    # Use "clipboard info" to verify the type exists, not coercion which can
+    # convert plain text into a bogus file URL.
+    has_file=$(osascript -e 'try
 clipboard info for «class furl»
 return "yes"
 on error
 return "no"
 end try' 2>/dev/null) || true
 
-if [ "$has_file" = "yes" ]; then
-    file_path=$(osascript -e 'try
+    if [ "$has_file" = "yes" ]; then
+        file_path=$(osascript -e 'try
 return POSIX path of (the clipboard as «class furl»)
 on error
 return ""
 end try' 2>/dev/null) || true
 
-    if [ -n "$file_path" ] && [ -e "$file_path" ]; then
-        log "Pasted file path: $file_path"
-        tmux send-keys -l -- "$file_path"
-        exit 0
+        if [ -n "$file_path" ] && [ -e "$file_path" ]; then
+            log "Pasted file path: $file_path"
+            send_text_to_tmux "$file_path"
+            return 0
+        fi
     fi
-fi
 
-if pngpaste - > /dev/null 2>&1; then
-    mkdir -p "$SAVE_DIR"
-    FILENAME="$(date +"$FILENAME_FORMAT").png"
-    FILEPATH="$SAVE_DIR/$FILENAME"
+    if pngpaste - > /dev/null 2>&1; then
+        mkdir -p "$SAVE_DIR"
+        FILENAME="$(date +"$FILENAME_FORMAT").png"
+        FILEPATH="$SAVE_DIR/$FILENAME"
 
-    if pngpaste "$FILEPATH" 2>/dev/null && [ -f "$FILEPATH" ]; then
-        OUTPUT="${OUTPUT_FORMAT//\{path\}/$FILEPATH}"
-        OUTPUT="${OUTPUT//\{filename\}/$FILENAME}"
-        OUTPUT="${OUTPUT//\{dir\}/$SAVE_DIR}"
+        if pngpaste "$FILEPATH" 2>/dev/null && [ -f "$FILEPATH" ]; then
+            OUTPUT="${OUTPUT_FORMAT//\{path\}/$FILEPATH}"
+            OUTPUT="${OUTPUT//\{filename\}/$FILENAME}"
+            OUTPUT="${OUTPUT//\{dir\}/$SAVE_DIR}"
 
-        log "Pasted image: $OUTPUT"
-        tmux send-keys -l -- "$OUTPUT"
+            log "Pasted image: $OUTPUT"
+            send_text_to_tmux "$OUTPUT"
+        else
+            rm -f "$FILEPATH"
+            log "Failed to save image, falling back to text paste"
+            paste_text
+        fi
     else
-        rm -f "$FILEPATH"
-        log "Failed to save image, falling back to text paste"
+        log "No image in clipboard, pasting text"
         paste_text
     fi
-else
-    log "No image in clipboard, pasting text"
-    paste_text
+}
+
+if [ "${PAW_TMUX_PASTE_SOURCE_ONLY:-0}" != "1" ] && [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
 fi
