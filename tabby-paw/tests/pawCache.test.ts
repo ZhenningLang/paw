@@ -424,11 +424,14 @@ test('the real cache component keeps the image Tabby just published', async () =
     )
     const images = path.join(box.home, '.config', 'paw', 'images')
     fs.mkdirSync(images, { recursive: true })
+    // Backdated deliberately. paw_cache.py never deletes a file younger than
+    // MIN_DELETE_AGE_SECONDS, so a cache written this instant is the case that must
+    // survive -- it would make this fixture prove nothing about deletion at all.
+    const aged = new Date(Date.now() - 86400 * 1000)
     for (let index = 1; index <= 12; index++) {
-        fs.writeFileSync(
-            path.join(images, `20250101_0000${String(index).padStart(2, '0')}.png`),
-            Buffer.concat([PNG, Buffer.alloc(8000)]),
-        )
+        const fixture = path.join(images, `20250101_0000${String(index).padStart(2, '0')}.png`)
+        fs.writeFileSync(fixture, Buffer.concat([PNG, Buffer.alloc(8000)]))
+        fs.utimesSync(fixture, aged, aged)
     }
     fs.writeFileSync(path.join(images, 'keep-me.txt'), 'unowned')
     writeConfig(box, JSON.stringify({

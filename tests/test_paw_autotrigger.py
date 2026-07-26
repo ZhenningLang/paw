@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -33,8 +34,17 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def png(path, payload=b""):
+# See test_paw_cache.py: a fixture cache has to be old, because K19 protects anything
+# younger than MIN_DELETE_AGE_SECONDS and a "now" timestamp would make every deletion
+# fixture vacuous.
+FIXTURE_AGE_SECONDS = 86400
+
+
+def png(path, payload=b"", age_seconds=FIXTURE_AGE_SECONDS):
     Path(path).write_bytes(PNG_MAGIC + payload)
+    if age_seconds:
+        stamp = time.time() - age_seconds
+        os.utime(path, (stamp, stamp))
 
 
 def sandbox_env(home):
@@ -600,6 +610,110 @@ class ConcurrentWriterTests(SandboxTestCase):
         )
 
 
+class RecentFileFloorTests(SandboxTestCase):
+    """K19 -- the gap `--exclude-file` structurally cannot close.
+
+    Each writer names only its own file in the exclude, so writer A's cleanup was free to
+    delete the image writer B published a moment earlier. The trigger needs three things
+    at once (over limit, near-simultaneous pastes, and the new names not sorting last --
+    a rolled-back clock or a non-monotonic filename_format), which is exactly what K11
+    was written to survive.
+    """
+
+    def over_limit_fixture(self, home, max_cache_bytes=40000):
+        images = home / ".config" / "paw" / "images"
+        for index in range(1, 13):
+            png(images / f"20260101_0000{index:02d}.png", b"x" * 8000)
+        self.write_config(home, max_cache_bytes=max_cache_bytes)
+        return images
+
+    def clean(self, home, exclude=()):
+        arguments = ["clean"]
+        if exclude:
+            path = home / "exclude"
+            path.write_bytes(b"".join(os.fsencode(name) + b"\0" for name in exclude))
+            arguments += ["--exclude-file", str(path)]
+        return run_python(CACHE_SCRIPT, *arguments, home=home)
+
+    def test_another_writers_fresh_image_survives_a_cleanup_it_did_not_trigger(self):
+        """The reproduction, at the level the defect lives on.
+
+        Both new names sort oldest, so filename order offers no protection and the
+        exclude only covers one of them. Without the age floor the other one is deleted.
+        """
+        home = self.sandbox()
+        images = self.over_limit_fixture(home)
+        mine, theirs = "20200101_000000.png", "20200101_000001.png"
+        png(images / mine, b"x" * 8000, age_seconds=0)
+        png(images / theirs, b"x" * 8000, age_seconds=0)
+
+        result = self.clean(home, exclude=[mine])
+
+        self.assertIn(result.returncode, (0, 4), result.stderr)
+        self.assertTrue((images / mine).exists(), "the excluded file was deleted")
+        self.assertTrue(
+            (images / theirs).exists(),
+            "a fresh image from another writer was deleted by this cleanup",
+        )
+        self.assertIn(f"SKIP {json.dumps(theirs)} too-recent", result.stdout)
+        # The point of the fixture: the run really did delete, so survival means
+        # something. An empty plan would make the assertions above vacuous.
+        self.assertIn("DELETED ", result.stdout)
+
+    def test_the_floor_does_not_stop_an_aged_cache_from_being_reclaimed(self):
+        """Protection has to be bounded, or the quota stops working entirely."""
+        home = self.sandbox()
+        images = self.over_limit_fixture(home)
+        before = len(list(images.iterdir()))
+
+        result = self.clean(home)
+
+        self.assertIn(result.returncode, (0, 4), result.stderr)
+        self.assertLess(len(list(images.iterdir())), before)
+
+    def test_a_cache_of_only_fresh_files_reports_the_excess_instead_of_deleting(self):
+        home = self.sandbox()
+        images = home / ".config" / "paw" / "images"
+        for index in range(1, 13):
+            png(images / f"20260101_0000{index:02d}.png", b"x" * 8000, age_seconds=0)
+        self.write_config(home, max_cache_bytes=40000)
+        before = sorted(p.name for p in images.iterdir())
+
+        result = self.clean(home)
+
+        self.assertEqual(result.returncode, 4, result.stdout)
+        self.assertEqual(sorted(p.name for p in images.iterdir()), before)
+        self.assertIn("remaining owned cache bytes above target", result.stderr)
+
+    def test_a_file_stamped_in_the_future_is_protected_not_deleted_first(self):
+        """A rolled-back clock makes the newest file look oldest; K11's original case."""
+        home = self.sandbox()
+        images = self.over_limit_fixture(home)
+        rolled_back = images / "20200101_000000.png"
+        png(rolled_back, b"x" * 8000, age_seconds=-3600)
+
+        result = self.clean(home)
+
+        self.assertIn(result.returncode, (0, 4), result.stderr)
+        self.assertTrue(rolled_back.exists(), "a future-stamped file was treated as old")
+
+    def test_fresh_files_still_count_against_the_quota(self):
+        """Protected from deletion is not the same as invisible to the accounting.
+
+        Dropping them out of owned_bytes would make `paw status` under-report and let the
+        cache sit over its limit while claiming it is not.
+        """
+        home = self.sandbox()
+        images = self.over_limit_fixture(home)
+        fresh = images / "20990101_000000.png"
+        png(fresh, b"x" * 8000, age_seconds=0)
+
+        payload = json.loads(run_python(CACHE_SCRIPT, "status", "--json", home=home).stdout)
+
+        self.assertEqual(payload["owned_files"], 13)
+        self.assertTrue(payload["over_limit"])
+
+
 # Files that are allowed to delete, and the exact call sites they may use. Anything else
 # in a non-Python writer is a boundary violation, whether or not it happens to be safe:
 # this gate is the only automated enforcement of the user's first non-negotiable
@@ -935,6 +1049,11 @@ CONFIG_FORMS = (
     ("custom-directory", '{"paste_image": {"max_cache_bytes": 1000, "save_directory": "~/Documents"}}'),
     ("section-not-object", '{"paste_image": []}'),
     ("broken-json", "{not json}"),
+    # Not a curiosity: any config whose values cannot be handed back intact makes the
+    # tmux parser emit a partial record, and the writer then has to decide what an
+    # incomplete answer means. A lone surrogate is simply the shortest way to produce one.
+    ("unencodable-string", '{"paste_image": {"max_cache_bytes": 1000, "filename_format": "\\ud800"}}'),
+    ("unencodable-directory", '{"paste_image": {"max_cache_bytes": 1000, "save_directory": "\\udfff"}}'),
 )
 
 # Sizes that straddle every limit above. fast keeps the pairs that actually cross a
@@ -1033,6 +1152,34 @@ class WriterQuotaShortcutTests(SandboxTestCase):
                                 f"while the component refuses it"
                             )
 
+    def test_a_partial_config_read_clears_the_limit_instead_of_defaulting_it(self):
+        """The mechanism behind the `unencodable-*` rows above, stated directly.
+
+        The shortcut is sound only while an unknown limit means "ask". Leaving the 1 GiB
+        default in place after a failed read turns "I could not learn the limit" into
+        "there is no limit worth asking about", which is the one reading that skips the
+        component's only refusal.
+        """
+        home = self.sandbox()
+        (home / ".config" / "paw" / "config.json").write_text(
+            '{"paste_image": {"max_cache_bytes": 1000, "filename_format": "\\ud800"}}'
+        )
+        script = (
+            f'PAW_TMUX_PASTE_SOURCE_ONLY=1 source "{TMUX_SCRIPT}"; '
+            f'echo "QUOTA_MAX=[$QUOTA_MAX] CONFIG_READ_VALID=[$CONFIG_READ_VALID]"'
+        )
+
+        result = subprocess.run(
+            ["bash", "-c", script], env=sandbox_env(home),
+            capture_output=True, text=True, timeout=300,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("QUOTA_MAX=[]", result.stdout)
+        self.assertIn("CONFIG_READ_VALID=[0]", result.stdout)
+        log = (home / ".config" / "paw" / "paw.log").read_text()
+        self.assertIn("Could not read config safely", log)
+
 
 class ReadmeContractTests(unittest.TestCase):
     """QA18 -- the user-visible contract, including what auto cleanup changes."""
@@ -1053,16 +1200,26 @@ class ReadmeContractTests(unittest.TestCase):
             self.assertIn(fragment, readme, fragment)
         self.assertIn("会随着自动清理而失效", readme)
         self.assertIn("不是删除你的原始图片", readme)
-        # K11 as implemented: the exclude covers the cleanup this writer triggers. The
-        # older, stronger promise ("一定不会被删") was not true across concurrent writers.
-        self.assertIn("不会被它自己触发的那次清理删除", readme)
-        self.assertNotIn("本次刚粘贴的图片一定不会被删", readme)
+        # K11 as implemented: the exclude covers the cleanup this writer triggered, and
+        # the age floor covers the ones other writers trigger. Round 1 could only promise
+        # the first, which is why the wording had been narrowed; K19 is what makes the
+        # plain promise true again, so the README states it plainly and says what it costs.
+        self.assertIn("刚粘贴的图片不会被删", readme)
+        self.assertIn("60 秒", readme)
+        self.assertIn("短时间略微超过上限", readme)
         # An oversized paste is silent on the terminal; the user has to be told.
         self.assertIn("终端上不会出现任何内容", readme)
-        # 0600 applies to newly written files only; the promise must not read as
-        # unconditional while 1711 existing images are still 0644.
+        # The file-mode contract has three facts, and this asserts the facts rather than
+        # one sentence carrying them: rewording the paragraph is allowed, dropping a fact
+        # is not. (An exact-sentence assertion turned a pure rewrite into a red test.)
+        self.assertIn("0600", readme)
+        self.assertIn("0644", readme)
         self.assertIn("新写入", readme)
-        self.assertIn("已有的历史图片不会被改动", readme)
+        self.assertRegex(
+            readme,
+            r"不会自动(改动|修改)[^。\n]{0,20}(已有|存量|历史)",
+            "README must say Paw never rewrites the permissions of files it finds",
+        )
         # And nothing in the tree may chmod the user's existing files.
         for name in ("paw.py", "paw_cli.py", "paw_cache.py", "paw-tmux-paste.sh", "install.sh"):
             source = (ROOT / name).read_text()

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
@@ -39,8 +40,18 @@ def write_config(home, **paste_image):
     return config_dir / "images"
 
 
-def png_file(path, payload=b""):
+# A cache under quota pressure is one that has been filling up for weeks. Fixtures have
+# to look like that, because K19 refuses to delete anything younger than
+# MIN_DELETE_AGE_SECONDS -- files stamped "now" are the case that must survive, not the
+# case that exercises deletion.
+FIXTURE_AGE_SECONDS = 86400
+
+
+def png_file(path, payload=b"", age_seconds=FIXTURE_AGE_SECONDS):
     path.write_bytes(b"\x89PNG\r\n\x1a\n" + payload)
+    if age_seconds:
+        stamp = time.time() - age_seconds
+        os.utime(path, (stamp, stamp))
 
 
 def run_cache(home, *arguments, timeout=None):

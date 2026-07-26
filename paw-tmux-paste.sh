@@ -109,6 +109,12 @@ PY
             log "Invalid config; using defaults"
         fi
     else
+        # A partial or failed read is "I could not learn the limit", not "there is no
+        # limit configured". Leaving the numeric default in QUOTA_MAX would let the hot
+        # path shortcut below skip a call the component would have refused (K18), so the
+        # limit is cleared and the writer has to ask.
+        QUOTA_MAX=""
+        CONFIG_READ_VALID=0
         log "Could not read config safely; using defaults"
     fi
 fi

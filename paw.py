@@ -81,7 +81,10 @@ def load_config():
     p = Path.home() / ".config" / "paw" / "config.json"
     if p.exists():
         try:
-            with open(p) as f:
+            # Pinned, like paw_cache.py and pawCache.ts: reading config.json in the
+            # locale encoding would make a non-ASCII save_directory fail to decode on a
+            # non-UTF-8 system and silently fall back to the defaults.
+            with open(p, encoding="utf-8") as f:
                 user = json.load(f)
             for k, v in user.items():
                 if k in config and isinstance(config[k], dict):
@@ -390,18 +393,38 @@ def save_clipboard_image(config):
 
 
 async def send_text_to_session(session, text):
-    if "\n" in text:
-        logger.error("Refusing to send text containing a newline")
-        return False
+    """The single place anything reaches the terminal.
+
+    Deliberately unfiltered: the user's third non-negotiable scenario is "paste a large
+    block of text", and a large block of text has newlines in it. Refusing them here is
+    what silently swallowed every multi-line paste in iTerm2.
+
+    [未验证] Multi-line text sent this way may bypass the terminal's bracketed-paste
+    wrapping, so a shell can act on the lines. That is the behaviour iTerm2 users already
+    had before Paw's cache work, and it is not something a refusal may be used to avoid.
+    """
     await session.async_send_text(text)
     return True
+
+
+async def send_path_to_session(session, path):
+    """Send a path Paw itself produced.
+
+    Paths are the case the newline gate exists for: iTerm2 has no `send-keys` boundary,
+    so a newline inside a generated path would arrive as a second command line, and no
+    legitimate path or output_format expansion contains one.
+    """
+    if "\n" in path:
+        logger.error("Refusing to send a path containing a newline")
+        return False
+    return await send_text_to_session(session, path)
 
 
 async def handle_paste(session, config):
     file_path = clipboard_file_path()
     if file_path:
         logger.info(f"Pasted file path: {file_path}")
-        await send_text_to_session(session, file_path)
+        await send_path_to_session(session, file_path)
         return
     if has_clipboard_image():
         filepath = save_clipboard_image(config)
@@ -413,7 +436,7 @@ async def handle_paste(session, config):
                 dir=os.path.dirname(filepath),
             )
             logger.info(f"Pasted image: {output}")
-            await send_text_to_session(session, output)
+            await send_path_to_session(session, output)
             return
     try:
         r = subprocess.run(["pbpaste"], capture_output=True, text=True, timeout=2)
@@ -423,9 +446,20 @@ async def handle_paste(session, config):
         logger.error(f"Text paste error: {e}")
 
 
+async def paste_for_session(session):
+    """One config read per paste.
+
+    This plugin lives as long as iTerm2 does -- days, sometimes. A config read once at
+    startup freezes max_cache_bytes, save_directory and filename_format for that whole
+    time, while paw_cache.py re-reads on every call. Lowering the limit would then leave
+    the writer permanently more permissive than the component (K18), which is the one
+    thing the quota shortcut may never be.
+    """
+    await handle_paste(session, load_config())
+
+
 async def main(connection):
     logger.info("Paw image paste plugin starting...")
-    config = load_config()
 
     pattern = iterm2.KeystrokePattern()
     pattern.required_modifiers = [iterm2.Modifier.COMMAND]
@@ -445,7 +479,7 @@ async def main(connection):
                             continue
                         session = window.current_tab.current_session
                         if session:
-                            await handle_paste(session, config)
+                            await paste_for_session(session)
     except Exception as e:
         logger.error(f"Plugin error: {e}", exc_info=True)
         raise

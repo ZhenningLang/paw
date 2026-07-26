@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Safe, manual management commands for Paw's image cache."""
+"""Paw's image cache: quota accounting and the only code in the tree that deletes.
+
+Reached two ways -- `paw cache status` / `clean` by hand, and automatically after every
+successful image paste from any of the three writers. The automatic path is by far the
+more frequent one, so every rule here runs unattended, many times a day.
+"""
 
 import fcntl
 import errno
@@ -20,6 +25,12 @@ MAX_DELETE_FILE_PERCENT = 50
 MAX_DELETE_BYTE_PERCENT = 30
 OPEN_RETRY_LIMIT = 8
 AUDIT_LOG_FAILURE_EXIT = 6
+# K19: nothing this young is ever deleted, by any caller. `--exclude-file` only carries
+# the basename of the writer that asked, so it cannot protect an image another writer
+# published a moment earlier -- that writer's cleanup would still be free to take it.
+# An age floor closes that without any writer having to know about the others, and it can
+# only ever narrow what gets deleted.
+MIN_DELETE_AGE_SECONDS = 60
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 BUILTIN_PATTERNS = (
     re.compile(r"^\d{8}_\d{6}\.png$"),
@@ -51,6 +62,7 @@ class Entry:
     allocated_bytes: int
     device: Optional[int] = None
     inode: Optional[int] = None
+    recent: bool = False
 
 
 @dataclass(frozen=True)
@@ -73,6 +85,7 @@ class Scan:
 class DeletionPlan:
     entries: Tuple[Entry, ...]
     excluded: Tuple[Entry, ...]
+    recent: Tuple[Entry, ...]
     released_bytes: int
     remaining_bytes: int
     target_bytes: int
@@ -341,9 +354,23 @@ def entry_for_non_regular(name, file_stat):
     return Entry(name, "skipped", reason, allocated_bytes(file_stat))
 
 
+def is_recent(file_stat, now):
+    """K19: too young to delete, whichever writer is asking.
+
+    mtime, and deliberately not ctime: a protective gate is allowed to trust a timestamp
+    the user could forge, because forging it can only ever save a file. (K7 refuses mtime
+    for deletion *order* for the mirror-image reason -- there a forged value changes what
+    goes.) A file stamped in the future -- what a clock that has just been rolled back
+    produces -- gives a negative age and counts as recent, which is the case K11 was
+    written for.
+    """
+    return now - file_stat.st_mtime < MIN_DELETE_AGE_SECONDS
+
+
 def scan_directory(directory_fd, filename_format):
     patterns, warning = derive_patterns(filename_format)
     warnings = (warning,) if warning else ()
+    now = time.time()
     entries = []
     for name in sorted(os.listdir(directory_fd)):
         try:
@@ -377,7 +404,15 @@ def scan_directory(directory_fd, filename_format):
                 entries.append(Entry(name, "unowned", "invalid-png-signature", byte_count))
             else:
                 entries.append(
-                    Entry(name, "owned", "owned", byte_count, file_stat.st_dev, file_stat.st_ino)
+                    Entry(
+                        name,
+                        "owned",
+                        "owned",
+                        byte_count,
+                        file_stat.st_dev,
+                        file_stat.st_ino,
+                        is_recent(file_stat, now),
+                    )
                 )
         except OSError as error:
             entries.append(Entry(name, "skipped", f"read-failed:{error.errno}", allocated_bytes(name_stat)))
@@ -390,10 +425,17 @@ def build_plan(owned, max_cache_bytes, excluded_names=frozenset()):
     initial_bytes = sum(entry.allocated_bytes for entry in owned)
     target_bytes = max_cache_bytes * TARGET_PERCENT // 100
     if initial_bytes <= max_cache_bytes:
-        return DeletionPlan((), (), 0, initial_bytes, target_bytes, 0, False)
+        return DeletionPlan((), (), (), 0, initial_bytes, target_bytes, 0, False)
 
     excluded = tuple(sorted((entry for entry in owned if entry.name in excluded_names), key=lambda entry: entry.name))
-    candidates = sorted((entry for entry in owned if entry.name not in excluded_names), key=lambda entry: entry.name)
+    unasked = [entry for entry in owned if entry.name not in excluded_names]
+    # K19 runs after the caller's own exclude: a file can be both, and reporting it as
+    # "excluded" is the more specific answer.
+    recent = tuple(sorted((entry for entry in unasked if entry.recent), key=lambda entry: entry.name))
+    candidates = sorted((entry for entry in unasked if not entry.recent), key=lambda entry: entry.name)
+    # Recent and excluded files still occupy the cache, so they stay in initial_bytes and
+    # in the caps' denominator. Protecting them can leave the target out of reach, which
+    # is reported as a limit hit rather than chased by deleting something protected.
     file_cap = len(owned) * MAX_DELETE_FILE_PERCENT // 100
     byte_cap = max_cache_bytes * MAX_DELETE_BYTE_PERCENT // 100
     selected = []
@@ -403,6 +445,7 @@ def build_plan(owned, max_cache_bytes, excluded_names=frozenset()):
             return DeletionPlan(
                 tuple(selected),
                 excluded,
+                recent,
                 released_bytes,
                 initial_bytes - released_bytes,
                 target_bytes,
@@ -415,6 +458,7 @@ def build_plan(owned, max_cache_bytes, excluded_names=frozenset()):
             return DeletionPlan(
                 tuple(selected),
                 excluded,
+                recent,
                 released_bytes,
                 initial_bytes - released_bytes,
                 target_bytes,
@@ -424,6 +468,7 @@ def build_plan(owned, max_cache_bytes, excluded_names=frozenset()):
     return DeletionPlan(
         tuple(selected),
         excluded,
+        recent,
         released_bytes,
         initial_bytes - released_bytes,
         target_bytes,
@@ -598,13 +643,16 @@ def print_plan(scan, plan):
             print(f"SKIP {display_name(entry.name)} {entry.reason}")
     for entry in plan.excluded:
         print(f"SKIP {display_name(entry.name)} excluded")
+    for entry in plan.recent:
+        print(f"SKIP {display_name(entry.name)} too-recent")
     for entry in plan.entries:
         print(f"DELETE {display_name(entry.name)} {entry.allocated_bytes}")
     if plan.limit_hit:
-        selected_names = {entry.name for entry in plan.entries}
-        excluded_names = {entry.name for entry in plan.excluded}
+        accounted = {entry.name for entry in plan.entries}
+        accounted |= {entry.name for entry in plan.excluded}
+        accounted |= {entry.name for entry in plan.recent}
         for entry in scan.owned:
-            if entry.name not in selected_names and entry.name not in excluded_names:
+            if entry.name not in accounted:
                 print(f"SKIP {display_name(entry.name)} deletion-limit")
     print(
         "plan: "

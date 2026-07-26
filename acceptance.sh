@@ -26,6 +26,42 @@ ok()   { printf '  ok   - %s\n' "$1"; PASS=$((PASS + 1)); }
 bad()  { printf '  FAIL - %s\n' "$1" >&2; FAIL=$((FAIL + 1)); }
 step() { printf '\n== %s\n' "$1"; }
 
+# ---------------------------------------------------------------- real-cache guard
+#
+# Phase 00 had a guard like this and no later phase kept one, which is how the real
+# cache's file modes changed during the run without anything noticing. It belongs at run
+# level, because this script is what spawns real detached cleaner processes.
+#
+# Strictly read-only: `find` and `stat` walk the directory and read metadata. Nothing
+# here opens a file, so it cannot alter the images either.
+REAL_PAW_DIR="$HOME/.config/paw"
+GUARD_BEFORE="$(mktemp)"
+GUARD_AFTER="$(mktemp)"
+
+snapshot_real_paw() {
+    # paw.log / paw.pid / paw.sock legitimately change while Paw is in use.
+    find "$REAL_PAW_DIR" -mindepth 1 \
+        ! -name 'paw.log' ! -name 'paw.pid' ! -name 'paw.sock' ! -name 'paw_cache.lock' \
+        -exec stat -f '%N|%i|%p|%z' {} + 2>/dev/null | sort > "$1"
+}
+
+check_real_paw_untouched() {
+    step "real cache guard: nothing under $REAL_PAW_DIR may change"
+    if [ ! -d "$REAL_PAW_DIR" ]; then
+        ok "no real Paw directory on this machine; nothing to guard"
+        return
+    fi
+    snapshot_real_paw "$GUARD_AFTER"
+    if diff -q "$GUARD_BEFORE" "$GUARD_AFTER" >/dev/null; then
+        ok "$(wc -l < "$GUARD_BEFORE" | tr -d ' ') real entries unchanged (name, inode, mode, size)"
+    else
+        bad "the real Paw directory changed during this run:"
+        diff "$GUARD_BEFORE" "$GUARD_AFTER" | head -20 >&2
+    fi
+}
+
+[ -d "$REAL_PAW_DIR" ] && snapshot_real_paw "$GUARD_BEFORE"
+
 make_sandbox() {
     local box
     box="$(mktemp -d)"
@@ -91,7 +127,14 @@ last_sent() {
     grep -E 'Pasted (image|file path):' "$1/.config/paw/paw.log" 2>/dev/null | tail -1
 }
 
-mk() { printf '%s' "$PNG_MAGIC" > "$1"; head -c "$2" /dev/zero | tr '\0' x >> "$1"; }
+# Backdated on purpose: K19 never deletes a file younger than MIN_DELETE_AGE_SECONDS, so
+# a cache written this second is the case that must survive, not the case that proves
+# deletion works. A real over-quota cache is months old.
+mk() {
+    printf '%s' "$PNG_MAGIC" > "$1"
+    head -c "$2" /dev/zero | tr '\0' x >> "$1"
+    touch -t 202601010101 "$1"
+}
 
 # ------------------------------------------------------------------ A6 scenarios
 step "A6 three user scenarios must not regress"
@@ -281,6 +324,9 @@ for name in paw_cache.py paw-tmux-paste.sh paw_cli.py paw_segmenter.py paw.zsh p
                                     || bad "install.sh did not ship $name"
 done
 rm -rf "$box"
+
+check_real_paw_untouched
+rm -f "$GUARD_BEFORE" "$GUARD_AFTER"
 
 printf '\n== acceptance: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

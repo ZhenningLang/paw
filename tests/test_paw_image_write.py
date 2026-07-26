@@ -1,4 +1,5 @@
 import importlib.util
+import ast
 import asyncio
 import contextlib
 import json
@@ -174,14 +175,127 @@ class ImageWriteSafetyTests(PawModuleTestCase):
             ), mock.patch.object(module.logger, "error") as error:
                 asyncio.run(module.handle_paste(session, config))
             self.assertEqual(session.sent, [])
-            error.assert_called_once_with("Refusing to send text containing a newline")
+            error.assert_called_once_with("Refusing to send a path containing a newline")
 
     def test_send_gate_preserves_single_line_text(self):
         with tempfile.TemporaryDirectory() as root:
             module = self.load_paw(Path(root))
             session = Session()
-            self.assertTrue(asyncio.run(module.send_text_to_session(session, "safe path with spaces.png")))
+            self.assertTrue(asyncio.run(module.send_path_to_session(session, "safe path with spaces.png")))
             self.assertEqual(session.sent, ["safe path with spaces.png"])
+
+
+class PlainTextPasteTests(PawModuleTestCase):
+    """Scenario 3 of the user's three: pasting a large block of text still works.
+
+    The newline gate belongs to paths. Applying it to clipboard text made every
+    multi-line paste in iTerm2 do nothing at all -- no text, no error, just a log line.
+    """
+
+    def paste_clipboard(self, module, session, text):
+        def run(command, **kwargs):
+            self.assertEqual(command, ["pbpaste"])
+            return types.SimpleNamespace(returncode=0, stdout=text)
+
+        with mock.patch.object(module, "clipboard_file_path", return_value=None), \
+                mock.patch.object(module, "has_clipboard_image", return_value=False), \
+                mock.patch.object(module.subprocess, "run", side_effect=run):
+            asyncio.run(module.handle_paste(session, {}))
+
+    def test_multi_line_clipboard_text_is_pasted_rather_than_swallowed(self):
+        for label, text in (
+            ("two lines", "line one\nline two\n"),
+            ("a paragraph", "\n".join(f"line {n}" for n in range(50))),
+            ("trailing newline only", "just one line\n"),
+            ("crlf", "windows\r\nline\r\n"),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as root:
+                module = self.load_paw(Path(root))
+                session = Session()
+                with mock.patch.object(module.logger, "error") as error:
+                    self.paste_clipboard(module, session, text)
+                self.assertEqual(session.sent, [text], label)
+                error.assert_not_called()
+
+    def test_single_line_clipboard_text_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as root:
+            module = self.load_paw(Path(root))
+            session = Session()
+            self.paste_clipboard(module, session, "plain text")
+            self.assertEqual(session.sent, ["plain text"])
+
+    def test_a_generated_path_with_a_newline_is_still_refused(self):
+        """Narrowing the gate must not remove it: paths keep the check."""
+        with tempfile.TemporaryDirectory() as root:
+            module = self.load_paw(Path(root))
+            session = Session()
+            copied = f"{root}/evil\nrm -rf /tmp/x"
+            with mock.patch.object(module, "clipboard_file_path", return_value=copied), \
+                    mock.patch.object(module.logger, "error") as error:
+                asyncio.run(module.handle_paste(session, {}))
+            self.assertEqual(session.sent, [])
+            error.assert_called_once_with("Refusing to send a path containing a newline")
+
+    def test_there_is_still_exactly_one_way_out_to_the_terminal(self):
+        """iTerm2 has no send-keys boundary, so the exit point stays single and named."""
+        source = (ROOT / "paw.py").read_text()
+        self.assertEqual(source.count("session.async_send_text("), 1)
+        self.assertIn("async def send_text_to_session(session, text):", source)
+        self.assertIn("async def send_path_to_session(session, path):", source)
+
+
+class ConfigFreshnessTests(PawModuleTestCase):
+    """The plugin outlives any single config read (K18).
+
+    iTerm2 keeps this process alive for days. A config loaded once at startup freezes the
+    limit the quota shortcut trusts, so lowering max_cache_bytes would leave the writer
+    permanently more permissive than paw_cache.py.
+    """
+
+    def write_config(self, home, **paste_image):
+        (home / ".config" / "paw").mkdir(parents=True, exist_ok=True)
+        (home / ".config" / "paw" / "config.json").write_text(
+            json.dumps({"paste_image": paste_image})
+        )
+
+    def test_each_paste_reads_the_config_again(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            self.write_config(home, output_format="first {path}")
+            module = self.load_paw(home)
+            session = Session()
+            seen = []
+
+            with mock.patch.dict(os.environ, {"HOME": str(home)}), \
+                    mock.patch.object(module, "clipboard_file_path", return_value=None), \
+                    mock.patch.object(module, "has_clipboard_image", return_value=True), \
+                    mock.patch.object(module, "save_clipboard_image",
+                                      side_effect=lambda config: seen.append(config) or "/i.png"):
+                asyncio.run(module.paste_for_session(session))
+                # The user edits config.json while iTerm2 keeps running.
+                self.write_config(home, output_format="second {path}")
+                asyncio.run(module.paste_for_session(session))
+
+            self.assertEqual(session.sent, ["first /i.png", "second /i.png"])
+            self.assertEqual(
+                [config["paste_image"]["output_format"] for config in seen],
+                ["first {path}", "second {path}"],
+            )
+
+    def test_the_keystroke_loop_holds_no_config_of_its_own(self):
+        """A behavioural test cannot drive iterm2's monitor loop; this pins the shape."""
+        tree = ast.parse((ROOT / "paw.py").read_text())
+        main = next(
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "main"
+        )
+        calls = [
+            node.func.id for node in ast.walk(main)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        ]
+        self.assertNotIn("load_config", calls, "main() must not cache a config across pastes")
+        self.assertNotIn("handle_paste", calls, "main() must go through paste_for_session")
+        self.assertIn("paste_for_session", calls)
 
     def test_tiff_fallback_uses_scoped_temp_file_when_directory_contains_png(self):
         with tempfile.TemporaryDirectory() as root:
