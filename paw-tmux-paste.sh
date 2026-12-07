@@ -199,9 +199,17 @@ shell_quote() {
     local path="$1"
     if [[ "$path" =~ ^/[A-Za-z0-9_/.@%+=,:-]+$ ]]; then
         printf '%s' "$path"
-    else
-        printf "'%s'" "${path//\'/\'\\''}"
+        return
     fi
+    # Each apostrophe becomes '\'' (close quote, escaped apostrophe, reopen quote).
+    # Built piece by piece: the replacement in ${path//\'/...} handles backslashes
+    # differently in bash 3.2 and 5.x, and both mis-quote the path.
+    local quoted="" rest="$path"
+    while [[ "$rest" == *"'"* ]]; do
+        quoted="${quoted}${rest%%\'*}'\\''"
+        rest="${rest#*\'}"
+    done
+    printf "'%s%s'" "$quoted" "$rest"
 }
 
 safe_failed_image_cleanup() {
