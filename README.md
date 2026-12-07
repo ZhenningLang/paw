@@ -20,6 +20,7 @@
 | 剪贴板图片粘贴 | Cmd+V | iTerm2 Python 插件 / Tabby 插件 | iTerm2 / Tabby |
 | 剪贴板图片粘贴 | Ctrl+V / Cmd+V | tmux 按键绑定 + shell 脚本 | 任意终端 + tmux |
 | 剪贴板文件粘贴（Finder 里复制的文件、文件夹，一次多个也行） | Ctrl+V / Cmd+V | tmux 按键绑定 + shell 脚本 | 任意终端 + tmux |
+| 剪贴板文件粘贴（同上） | Cmd+V | iTerm2 Python 插件 | iTerm2 |
 | Cmd+Z 撤销 | Cmd+Z | iTerm2 plist 键映射 / Tabby 插件 | iTerm2 / Tabby |
 
 ### 中文分词跳转
@@ -35,9 +36,10 @@
 - **Tabby**：通过 Electron 插件拦截粘贴
 - **tmux（推荐）**：通过 tmux 按键绑定 + shell 脚本，适用于任意终端（Ghostty、Alacritty 等）
 
-在 tmux 里，**文件**和**长文本**也走这条路：
+在 iTerm2 和 tmux 里，**文件**和**长文本**也走这条路：
 
 - 在 Finder 里复制若干文件或文件夹再粘贴，它们的路径会**全部**发到终端里，每行一个，组成一个 Markdown 列表（对应 Hermes Desktop 里一个文件一块）。只复制一个时发的是路径本身，带空格等字符的路径加单引号，和把文件从 Finder 拖进终端一样。
+- 多行内容（多个文件的列表、多行文字）按一次 bracketed paste 送入，shell 会把整块放进输入区，不会一行一行执行。iTerm2 里这是 paw 显式包上粘贴标记实现的（`async_send_text` 本身只是逐字输入）；没开 bracketed paste 的程序（如 macOS 自带的 bash 3.2）不认这层包装，仍会逐行执行。
 - 复制的文字较长时照常粘贴。tmux 只接受几十 KB 以内的单个命令参数，所以文字是经标准输入送进缓冲区的，再长也不会失败（实测 1 MB）。
 
 ## 安装
@@ -130,7 +132,7 @@ paw cache clean --dry-run   # 列出「将会删除」的清单，不实际删�
 
 三条粘贴路径（iTerm2 / Tabby / tmux）读同一份 `config.json`，所以配额在哪个终端里粘贴都一样生效。
 
-> 在 Finder 里复制**文件**再粘贴时，三条路径都不会把文件图标存成 PNG，但可见结果不同：iTerm2 会把第一个文件的路径发到终端里，tmux 会把**所有**文件和文件夹的路径发到终端里（多个时是每行一个的 Markdown 列表，单个时按 shell 规则加引号），Tabby 则交还给它自带的粘贴行为。
+> 在 Finder 里复制**文件**再粘贴时，三条路径都不会把文件图标存成 PNG。iTerm2 和 tmux 贴出来的内容相同：**所有**文件和文件夹的路径都会发到终端里（多个时是每行一个的 Markdown 列表，单个时按 shell 规则加引号），Tabby 则交还给它自带的粘贴行为。
 
 ### 图片缓存自动清理
 
@@ -167,7 +169,7 @@ find ~/.config/paw/images -maxdepth 1 -type f -exec chmod 600 {} +
 ├── paw_cli.py          # CLI 管理工具
 ├── paw_segmenter.py    # jieba 分词 daemon（Unix socket）
 ├── paw.zsh             # zle widget + 按键绑定
-├── paw.py              # iTerm2 图片粘贴插件
+├── paw.py              # iTerm2 文件/图片粘贴插件
 ├── paw-tmux-paste.sh   # tmux 图片粘贴脚本
 ├── paw_cache.py        # 图片缓存配额与清理（唯一执行删除的组件）
 ├── venv/               # Python 虚拟环境 (jieba)
