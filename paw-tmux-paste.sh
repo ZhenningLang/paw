@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Paw tmux paste - files, images and text on the clipboard, pasted into tmux.
-# Files copied in Finder are sent as their paths, all of them on one line.
+# Files copied in Finder are sent as their path, several of them as a Markdown list.
 # If the clipboard contains an image, saves it and sends the file path.
 # Otherwise falls back to normal text paste.
 
@@ -27,13 +27,11 @@ MAX_CLIPBOARD_FILES=100
 # Every file URL on the clipboard, for one osascript call.
 #
 # The two AppleScript calls this replaces ("clipboard info", then "the clipboard as furl")
-# could only ever name the first of several files copied in Finder. The answer has two
-# lines. The first is how many usable file URLs the clipboard holds; the second is the
-# line to type: up to MAX_FILES of them, separated by one space, each left bare when it
-# needs no quoting and single-quoted otherwise, which is the form Finder produces when
-# you drag files into a terminal. A file that no longer exists, or whose path cannot be
-# typed as one line, is not usable and is left out of both lines. Nothing but file URLs
-# is read from the clipboard.
+# could only ever name the first of several files copied in Finder. The answer starts with
+# a line holding how many usable file URLs the clipboard holds, followed by up to
+# MAX_FILES of them, one per line, a folder's path ending in a slash. A file that no
+# longer exists, or whose path cannot be typed as one line, is not usable and is left
+# out. Nothing but file URLs is read from the clipboard.
 PAW_CLIPBOARD_FILES_JXA=''
 IFS= read -r -d '' PAW_CLIPBOARD_FILES_JXA <<'JXA' || true
 ObjC.import("AppKit");
@@ -51,12 +49,9 @@ for (var i = 0; items && i < items.count; i++) {
   if (typeof p !== "string" || p.charAt(0) !== "/" || /[\n\r]/.test(p)) continue;
   if (!$.NSFileManager.defaultManager.fileExistsAtPath(p)) continue;
   total++;
-  if (paths.length < MAX_FILES) paths.push(p);
+  if (paths.length < MAX_FILES) paths.push(u.hasDirectoryPath ? p + "/" : p);
 }
-function quoted(p) {
-  return /^\/[A-Za-z0-9_\/.@%+=,:-]+$/.test(p) ? p : "'" + p.replace(/'/g, "'\\''") + "'";
-}
-total + "\n" + paths.map(quoted).join(" ");
+total + "\n" + paths.join("\n");
 JXA
 
 log() {
@@ -172,12 +167,9 @@ send_text_to_tmux() {
     tmux send-keys -l -- "$text"
 }
 
-paste_text() {
-    local text
-    text="$(pbpaste 2>/dev/null)" || true
-    if [ -z "$text" ]; then
-        return 0
-    fi
+# Put text in front of the terminal through the tmux buffer and bracketed paste.
+send_buffer() {
+    local text="$1" what="$2"
 
     # The text goes in on standard input, never as an argument. tmux carries a command's
     # arguments through its client/server channel, which caps one argument far below a
@@ -187,8 +179,29 @@ paste_text() {
         return 0
     fi
 
-    log "tmux paste-buffer failed; refusing to send text"
+    log "tmux paste-buffer failed; refusing to send $what"
     return 1
+}
+
+paste_text() {
+    local text
+    text="$(pbpaste 2>/dev/null)" || true
+    if [ -z "$text" ]; then
+        return 0
+    fi
+
+    send_buffer "$text" "text"
+}
+
+# One path as a shell needs it: bare when it needs no quoting, single-quoted otherwise,
+# which is the form Finder produces when a file is dragged into a terminal.
+shell_quote() {
+    local path="$1"
+    if [[ "$path" =~ ^/[A-Za-z0-9_/.@%+=,:-]+$ ]]; then
+        printf '%s' "$path"
+    else
+        printf "'%s'" "${path//\'/\'\\''}"
+    fi
 }
 
 safe_failed_image_cleanup() {
@@ -358,32 +371,30 @@ trigger_cache_cleanup() {
     rm -f -- "$exclude_file"
 }
 
-# The line to type when the clipboard holds Finder files, as "<usable count><TAB><line>".
-# Prints nothing when there are none, when osascript fails, or when the answer is not in
-# the shape described above, so the caller goes on to the image and text paths as before.
-clipboard_files_line() {
-    local answer total line
+# The file URLs on the clipboard: a first line with how many usable ones there are, then
+# one path per line. Prints nothing when there are none, when osascript fails, or when the
+# answer does not have that shape, so the caller goes on to the image and text paths as
+# before.
+clipboard_files() {
+    local answer total
     answer="$(osascript -l JavaScript -e "$PAW_CLIPBOARD_FILES_JXA" 2>/dev/null)" || return 0
-    if [[ "$answer" != *$'\n'* ]]; then
-        return 0
-    fi
     total="${answer%%$'\n'*}"
-    line="${answer#*$'\n'}"
     case "$total" in
         ''|*[!0-9]*) return 0 ;;
     esac
-    if [[ "$line" == *$'\n'* ]] || [ -z "$line" ]; then
+    if [ "$total" = "0" ] || [[ "$answer" != *$'\n'* ]]; then
         return 0
     fi
     # The length check keeps a nonsensical count from overflowing the comparison.
     if [ "${#total}" -le 9 ] && [ "$total" -gt "$MAX_CLIPBOARD_FILES" ]; then
         log "Clipboard holds $total files; pasting the first $MAX_CLIPBOARD_FILES"
     fi
-    printf '%s\t%s' "$total" "$line"
+    printf '%s' "$answer"
 }
 
 main() {
-    local file_answer file_total file_line FILENAME FILEPATH OUTPUT STAGING STAGING_NAME IMAGE_SIZE SEND_STATUS
+    local file_answer file_total file_line file_path file_list file_paths file_shown
+    local FILENAME FILEPATH OUTPUT STAGING STAGING_NAME IMAGE_SIZE SEND_STATUS
 
     if ! command -v pngpaste &>/dev/null; then
         log "pngpaste not found, falling back to text paste"
@@ -394,16 +405,34 @@ main() {
     # Check if the clipboard contains file references (files or folders copied in Finder).
     # Must come before pngpaste check, because Finder also puts the file icon
     # as an image into the clipboard.
-    file_answer="$(clipboard_files_line)" || true
-    file_total="${file_answer%%$'\t'*}"
-    file_line="${file_answer#*$'\t'}"
-    if [ -n "$file_answer" ] && [ -n "$file_line" ]; then
-        if [ "$file_total" -gt 1 ]; then
-            log "Pasted file paths: $file_line"
-        else
-            log "Pasted file path: $file_line"
-        fi
+    file_answer="$(clipboard_files)" || true
+    file_total="${file_answer%%$'\n'*}"
+    file_paths=()
+    if [ -n "$file_answer" ] && [ "$file_total" != "0" ]; then
+        while IFS= read -r file_path; do
+            file_paths+=("$file_path")
+        done <<< "${file_answer#*$'\n'}"
+    fi
+
+    if [ "${#file_paths[@]}" -eq 1 ]; then
+        file_line="$(shell_quote "${file_paths[0]}")"
+        log "Pasted file path: $file_line"
         send_text_to_tmux "$file_line"
+        return 0
+    fi
+    if [ "${#file_paths[@]}" -gt 1 ]; then
+        # Several files go in as a Markdown list, one per line, the way Hermes Desktop shows
+        # one block per file. The list has newlines, so it takes the bracketed-paste path and
+        # never send-keys.
+        file_list=""
+        for file_path in "${file_paths[@]}"; do
+            file_list="${file_list}- ${file_path}"$'\n'
+        done
+        # paw.log keeps showing exactly what was sent, on one line.
+        file_shown="${file_list%$'\n'}"
+        file_shown="${file_shown//$'\n'/ | }"
+        log "Pasted ${#file_paths[@]} file paths as a list: $file_shown"
+        send_buffer "${file_list%$'\n'}" "file list"
         return 0
     fi
 

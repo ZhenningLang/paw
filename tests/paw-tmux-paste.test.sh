@@ -66,7 +66,7 @@ assert_tmux_calls() {
 
 assert_main_locals() {
     local name
-    for name in file_answer file_total file_line FILENAME FILEPATH OUTPUT STAGING STAGING_NAME IMAGE_SIZE SEND_STATUS; do
+    for name in file_answer file_total file_line file_path file_list file_paths file_shown FILENAME FILEPATH OUTPUT STAGING STAGING_NAME IMAGE_SIZE SEND_STATUS; do
         if declare -p "$name" >/dev/null 2>&1; then
             printf 'leaked to global scope: %s\n' "$name" >&2
             return 1
@@ -102,7 +102,7 @@ osascript() {
         return 0
     fi
     if [ "${MOCK_FURL_TOTAL_SET:-0}" = "1" ]; then
-        printf '%s\n%s' "$MOCK_FURL_TOTAL" "$MOCK_FURL_LINE"
+        printf '%s\n%s' "$MOCK_FURL_TOTAL" "$MOCK_FURL_LINES"
         return 0
     fi
     # With nothing configured, the real lister's answer for a clipboard without files.
@@ -578,14 +578,14 @@ touch "$finder_path"
 MOCK_PNGPASTE_AVAILABLE=1
 MOCK_FURL_TOTAL_SET=1
 MOCK_FURL_TOTAL=1
-MOCK_FURL_LINE="$finder_path"
+MOCK_FURL_LINES="$finder_path"
 MOCK_EXPECT_SEND_KEYS_SET=1
 MOCK_EXPECT_SEND_KEYS="$finder_path"
 MOCK_LOG_TIMESTAMP_SET=1
 
 export PAW_TMUX_PASTE_SOURCE_ONLY=1
 source "$SCRIPT_PATH"
-unset file_answer file_total file_line FILENAME FILEPATH OUTPUT
+unset file_answer file_total file_line file_path file_list file_paths file_shown FILENAME FILEPATH OUTPUT
 main
 
 assert_tmux_calls "send-keys"
@@ -608,7 +608,7 @@ MOCK_PNGPASTE_AVAILABLE=1
 # The lister leaves out a file that no longer exists, so its answer has nothing to send.
 MOCK_FURL_TOTAL_SET=1
 MOCK_FURL_TOTAL=0
-MOCK_FURL_LINE=""
+MOCK_FURL_LINES=""
 MOCK_IMAGE_PROBE=1
 MOCK_IMAGE_SAVE=success
 MOCK_STAGING_DIR="$HOME/.config/paw/images"
@@ -651,7 +651,7 @@ MOCK_LOG_TIMESTAMP_SET=1
 export PAW_TMUX_PASTE_SOURCE_ONLY=1
 source "$SCRIPT_PATH"
 OUTPUT_FORMAT="path={path}; filename={filename}; dir={dir}"
-unset file_answer file_total file_line FILENAME FILEPATH OUTPUT STAGING STAGING_NAME IMAGE_SIZE SEND_STATUS
+unset file_answer file_total file_line file_path file_list file_paths file_shown FILENAME FILEPATH OUTPUT STAGING STAGING_NAME IMAGE_SIZE SEND_STATUS
 main
 
 [ -f "$expected_path" ]
@@ -1017,60 +1017,95 @@ fi
 EOF
 }
 
-test_several_finder_paths_are_sent_on_one_line() {
+test_several_finder_files_go_in_as_a_markdown_list() {
     run_isolated <<'EOF'
-# The lister's answer for three files copied in Finder, one of which needs quoting.
+# The lister's answer for three items copied in Finder: two files, one with a space in
+# its name, and a folder.
 one="$HOME/one.txt"
-two="'$HOME/two words.txt'"
-three="$HOME/three.txt"
-line="$one $two $three"
+two="$HOME/two words.txt"
+three="$HOME/folder/"
+answer="$one"$'\n'"$two"$'\n'"$three"
+list="- $one"$'\n'"- $two"$'\n'"- $three"
 MOCK_PNGPASTE_AVAILABLE=1
 MOCK_FURL_TOTAL_SET=1
 MOCK_FURL_TOTAL=3
-MOCK_FURL_LINE="$line"
-MOCK_EXPECT_SEND_KEYS_SET=1
-MOCK_EXPECT_SEND_KEYS="$line"
+MOCK_FURL_LINES="$answer"
+MOCK_EXPECT_LOAD_BUFFER_SET=1
+MOCK_EXPECT_LOAD_BUFFER="$list"
+MOCK_EXPECT_PASTE_BUFFER=1
 MOCK_LOG_TIMESTAMP_SET=1
 
 export PAW_TMUX_PASTE_SOURCE_ONLY=1
 source "$SCRIPT_PATH"
-unset file_answer file_total file_line FILENAME FILEPATH OUTPUT
+unset file_answer file_total file_line file_path file_list file_paths file_shown FILENAME FILEPATH OUTPUT
 main
 
-assert_tmux_calls "send-keys"
+# A list has newlines, so it takes the buffer (bracketed paste) and never send-keys.
+# The tmux mock only answers load-buffer when standard input carries exactly this list.
+assert_tmux_calls "load-buffer paste-buffer"
 assert_call_count command 1
 assert_call_count osascript 1
 assert_call_count pngpaste 0
 assert_call_count pbpaste 0
-assert_call_count tmux 1
+assert_call_count tmux 2
 assert_call_count date 1
-grep -F "Pasted file paths: $line" "$PAW_LOG_FILE"
+grep -F "Pasted 3 file paths as a list: - $one | - $two | - $three" "$PAW_LOG_FILE"
+assert_main_locals
+EOF
+}
+
+test_a_single_finder_path_with_spaces_is_sent_shell_quoted() {
+    run_isolated <<'EOF'
+finder_path="$HOME/finder file.txt"
+touch "$finder_path"
+MOCK_PNGPASTE_AVAILABLE=1
+MOCK_FURL_TOTAL_SET=1
+MOCK_FURL_TOTAL=1
+MOCK_FURL_LINES="$finder_path"
+MOCK_EXPECT_SEND_KEYS_SET=1
+MOCK_EXPECT_SEND_KEYS="'$finder_path'"
+MOCK_LOG_TIMESTAMP_SET=1
+
+export PAW_TMUX_PASTE_SOURCE_ONLY=1
+source "$SCRIPT_PATH"
+unset file_answer file_total file_line file_path file_list file_paths file_shown FILENAME FILEPATH OUTPUT
+main
+
+assert_tmux_calls "send-keys"
+assert_call_count tmux 1
+grep -F "Pasted file path: '$finder_path'" "$PAW_LOG_FILE"
 assert_main_locals
 EOF
 }
 
 test_a_finder_list_over_the_limit_is_cut_and_logged() {
     run_isolated <<'EOF'
-line=""
+answer=""
+list=""
 for ((index = 0; index < 100; index++)); do
-    line="${line}${line:+ }$HOME/file-$index.txt"
+    path="$HOME/file-$index.txt"
+    answer="$answer"$'\n'"$path"
+    list="$list"$'\n'"- $path"
 done
+answer="${answer#*$'\n'}"
+list="${list#*$'\n'}"
 MOCK_PNGPASTE_AVAILABLE=1
 MOCK_FURL_TOTAL_SET=1
 MOCK_FURL_TOTAL=150
-MOCK_FURL_LINE="$line"
-MOCK_EXPECT_SEND_KEYS_SET=1
-MOCK_EXPECT_SEND_KEYS="$line"
+MOCK_FURL_LINES="$answer"
+MOCK_EXPECT_LOAD_BUFFER_SET=1
+MOCK_EXPECT_LOAD_BUFFER="$list"
+MOCK_EXPECT_PASTE_BUFFER=1
 MOCK_LOG_TIMESTAMP_SET=1
 
 export PAW_TMUX_PASTE_SOURCE_ONLY=1
 source "$SCRIPT_PATH"
-unset file_answer file_total file_line FILENAME FILEPATH OUTPUT
+unset file_answer file_total file_line file_path file_list file_paths file_shown FILENAME FILEPATH OUTPUT
 main
 
-assert_tmux_calls "send-keys"
+assert_tmux_calls "load-buffer paste-buffer"
 grep -F "Clipboard holds 150 files; pasting the first 100" "$PAW_LOG_FILE"
-grep -F "Pasted file paths: $line" "$PAW_LOG_FILE"
+grep -F "Pasted 100 file paths as a list: " "$PAW_LOG_FILE"
 assert_main_locals
 EOF
 }
@@ -1150,7 +1185,8 @@ run_test test_paste_text_skips_tmux_when_clipboard_is_empty "empty clipboard is 
 run_test test_pngpaste_missing_falls_back_to_text "pngpaste missing falls back to text"
 run_test test_finder_file_path_is_sent "Finder file path is sent"
 run_test test_missing_finder_path_continues_to_image_paste "missing Finder path continues to image paste"
-run_test test_several_finder_paths_are_sent_on_one_line "several Finder files are sent on one line"
+run_test test_several_finder_files_go_in_as_a_markdown_list "several Finder files go in as a Markdown list"
+run_test test_a_single_finder_path_with_spaces_is_sent_shell_quoted "a single Finder path with spaces is sent shell-quoted"
 run_test test_a_finder_list_over_the_limit_is_cut_and_logged "a Finder list over the limit is cut and logged"
 run_test test_an_answer_that_is_not_a_file_list_is_ignored "an answer that is not a file list is ignored"
 run_test test_a_failing_lister_leaves_the_paste_untouched "a failing lister leaves the paste untouched"
