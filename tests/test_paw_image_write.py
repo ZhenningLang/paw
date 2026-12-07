@@ -167,7 +167,7 @@ class ImageWriteSafetyTests(PawModuleTestCase):
     def test_send_gate_rejects_newline_from_image_output_format(self):
         """The newline gate alone, with every clipboard probe faked.
 
-        handle_paste asks clipboard_file_path before the image branch. Left real, that
+        handle_paste asks clipboard_files before the image branch. Left real, that
         call read the user's clipboard, and a Finder file on it made handle_paste send
         the file's path and return before the gate was reached.
         """
@@ -176,7 +176,7 @@ class ImageWriteSafetyTests(PawModuleTestCase):
             session = Session()
             image_path = str(Path(root) / "image.png")
             config = {"paste_image": {"output_format": "{path}\nrm -rf /tmp/evil"}}
-            with mock.patch.object(module, "clipboard_file_path", return_value=None), \
+            with mock.patch.object(module, "clipboard_files", return_value=[]), \
                     mock.patch.object(module, "has_clipboard_image", return_value=True), \
                     mock.patch.object(module, "save_clipboard_image", return_value=image_path), \
                     mock.patch.object(module.logger, "error") as error:
@@ -204,24 +204,31 @@ class PlainTextPasteTests(PawModuleTestCase):
             self.assertEqual(command, ["pbpaste"])
             return types.SimpleNamespace(returncode=0, stdout=text)
 
-        with mock.patch.object(module, "clipboard_file_path", return_value=None), \
+        with mock.patch.object(module, "clipboard_files", return_value=[]), \
                 mock.patch.object(module, "has_clipboard_image", return_value=False), \
                 mock.patch.object(module.subprocess, "run", side_effect=run):
             asyncio.run(module.handle_paste(session, {}))
 
     def test_multi_line_clipboard_text_is_pasted_rather_than_swallowed(self):
-        for label, text in (
-            ("two lines", "line one\nline two\n"),
-            ("a paragraph", "\n".join(f"line {n}" for n in range(50))),
-            ("trailing newline only", "just one line\n"),
-            ("crlf", "windows\r\nline\r\n"),
+        """And it goes in whole: the block sits between the paste markers, in one send.
+
+        How the markers keep a shell from running the block a line at a time, and what is
+        dropped on the way, is pinned in test_paw_file_paste.py.
+        """
+        start, end = "\x1b[200~", "\x1b[201~"
+        paragraph = "\n".join(f"line {n}" for n in range(50))
+        for label, text, sent in (
+            ("two lines", "line one\nline two\n", start + "line one\nline two" + end),
+            ("a paragraph", paragraph, start + paragraph + end),
+            ("trailing newline only", "just one line\n", "just one line"),
+            ("crlf", "windows\r\nline\r\n", start + "windows\nline" + end),
         ):
             with self.subTest(case=label), tempfile.TemporaryDirectory() as root:
                 module = self.load_paw(Path(root))
                 session = Session()
                 with mock.patch.object(module.logger, "error") as error:
                     self.paste_clipboard(module, session, text)
-                self.assertEqual(session.sent, [text], label)
+                self.assertEqual(session.sent, [sent], label)
                 error.assert_not_called()
 
     def test_single_line_clipboard_text_is_unchanged(self):
@@ -237,7 +244,7 @@ class PlainTextPasteTests(PawModuleTestCase):
             module = self.load_paw(Path(root))
             session = Session()
             copied = f"{root}/evil\nrm -rf /tmp/x"
-            with mock.patch.object(module, "clipboard_file_path", return_value=copied), \
+            with mock.patch.object(module, "clipboard_files", return_value=[copied]), \
                     mock.patch.object(module.logger, "error") as error:
                 asyncio.run(module.handle_paste(session, {}))
             self.assertEqual(session.sent, [])
@@ -274,7 +281,7 @@ class ConfigFreshnessTests(PawModuleTestCase):
             seen = []
 
             with mock.patch.dict(os.environ, {"HOME": str(home)}), \
-                    mock.patch.object(module, "clipboard_file_path", return_value=None), \
+                    mock.patch.object(module, "clipboard_files", return_value=[]), \
                     mock.patch.object(module, "has_clipboard_image", return_value=True), \
                     mock.patch.object(module, "save_clipboard_image",
                                       side_effect=lambda config: seen.append(config) or "/i.png"):
@@ -497,14 +504,14 @@ class ConfigFreshnessTests(PawModuleTestCase):
 class ClipboardFileUrlTests(PawModuleTestCase):
     """QA11 -- Finder puts the file icon on the clipboard as an image too."""
 
-    def osascript_responses(self, module, furl_info, furl_path, image_flavour=True):
+    def osascript_responses(self, module, lister_answer, image_flavour=True):
+        """The lister printed 'lister_answer' (as bytes); the clipboard does or does not
+        also hold a Finder icon."""
         def run(command, **kwargs):
-            script = command[2]
-            if "«class furl»" in script and "clipboard info" in script:
-                return types.SimpleNamespace(returncode=0, stdout=furl_info)
-            if "«class furl»" in script:
-                return types.SimpleNamespace(returncode=0, stdout=furl_path)
-            if "clipboard info" in script:
+            if command[:4] == ["osascript", "-l", "JavaScript", "-e"]:
+                self.assertEqual(command[4], module.PAW_CLIPBOARD_FILES_JXA)
+                return types.SimpleNamespace(returncode=0, stdout=lister_answer, stderr=b"")
+            if "clipboard info" in command[2]:
                 return types.SimpleNamespace(returncode=0, stdout="yes" if image_flavour else "no")
             self.fail(f"unexpected command: {command}")
 
@@ -519,12 +526,13 @@ class ClipboardFileUrlTests(PawModuleTestCase):
             session = Session()
             saved = []
 
-            with self.osascript_responses(module, "yes\n", f"{copied}\n"), mock.patch.object(
+            with self.osascript_responses(module, f"1\n{copied}\n".encode()), mock.patch.object(
                 module, "save_clipboard_image", side_effect=lambda config: saved.append(config)
             ):
                 asyncio.run(module.handle_paste(session, {}))
 
-            self.assertEqual(session.sent, [str(copied)])
+            # One file: its path as a shell needs it. The icon is never saved.
+            self.assertEqual(session.sent, [f"'{copied}'"])
             self.assertEqual(saved, [])
 
     def test_plain_image_without_a_file_url_still_takes_the_image_path(self):
@@ -534,26 +542,30 @@ class ClipboardFileUrlTests(PawModuleTestCase):
             session = Session()
             image_path = str(home / "images" / "20260101_000000.png")
 
-            with self.osascript_responses(module, "no\n", ""), mock.patch.object(
+            with self.osascript_responses(module, b"0\n"), mock.patch.object(
                 module, "save_clipboard_image", return_value=image_path
             ):
                 asyncio.run(module.handle_paste(session, {}))
 
             self.assertEqual(session.sent, [image_path])
 
-    def test_a_file_url_pointing_nowhere_falls_through_to_the_image_path(self):
-        with tempfile.TemporaryDirectory() as root:
-            home = Path(root)
-            module = self.load_paw(home)
-            session = Session()
-            image_path = str(home / "images" / "20260101_000000.png")
+    def test_an_answer_that_is_not_the_listers_falls_through_to_the_image_path(self):
+        """The lister leaves a file that no longer exists out itself. Should its answer not
+        look like its answer at all, nothing from it is typed."""
+        for answer in (b"1\nnot-an-absolute-path\n", b"2\n/only-one\n", b"1\n", b"one\n/a\n"):
+            with self.subTest(answer=answer), tempfile.TemporaryDirectory() as root:
+                home = Path(root)
+                module = self.load_paw(home)
+                session = Session()
+                image_path = str(home / "images" / "20260101_000000.png")
 
-            with self.osascript_responses(module, "yes\n", f"{home / 'gone.txt'}\n"), mock.patch.object(
-                module, "save_clipboard_image", return_value=image_path
-            ):
-                asyncio.run(module.handle_paste(session, {}))
+                with self.osascript_responses(module, answer), mock.patch.object(
+                    module, "save_clipboard_image", return_value=image_path
+                ), mock.patch.object(module.logger, "error") as error:
+                    asyncio.run(module.handle_paste(session, {}))
 
-            self.assertEqual(session.sent, [image_path])
+                self.assertEqual(session.sent, [image_path], answer)
+                error.assert_called_once()
 
 
 class MalformedConfigTests(PawModuleTestCase):
@@ -676,7 +688,7 @@ class MalformedConfigTests(PawModuleTestCase):
             session = Session()
             image_path = str(home / "images" / "20260101_000000.png")
 
-            with mock.patch.object(module, "clipboard_file_path", return_value=None), \
+            with mock.patch.object(module, "clipboard_files", return_value=[]), \
                     mock.patch.object(module, "has_clipboard_image", return_value=True), \
                     mock.patch.object(module, "save_clipboard_image", return_value=image_path):
                 asyncio.run(module.handle_paste(session, {"paste_image": {"output_format": 7}}))
@@ -705,7 +717,7 @@ class MalformedConfigTests(PawModuleTestCase):
             session = Session()
             image_path = str(home / "images" / "20260101_000000.png")
 
-            with mock.patch.object(module, "clipboard_file_path", return_value=None), \
+            with mock.patch.object(module, "clipboard_files", return_value=[]), \
                     mock.patch.object(module, "has_clipboard_image", return_value=True), \
                     mock.patch.object(module, "save_clipboard_image", return_value=image_path):
                 asyncio.run(module.handle_paste(session, {"paste_image": []}))
@@ -834,7 +846,7 @@ class QuotaAndCleanupTests(PawModuleTestCase):
                     return types.SimpleNamespace(returncode=0, stdout="clipboard text")
                 self.fail(f"unexpected command: {command}")
 
-            with mock.patch.object(module, "clipboard_file_path", return_value=None), mock.patch.object(
+            with mock.patch.object(module, "clipboard_files", return_value=[]), mock.patch.object(
                 module, "has_clipboard_image", return_value=True
             ), mock.patch.object(
                 module, "save_clipboard_image", return_value=None
