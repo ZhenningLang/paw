@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Paw tmux paste - clipboard image detection and paste for tmux
-# If clipboard contains an image, saves it and sends the file path.
+# Paw tmux paste - files, images and text on the clipboard, pasted into tmux.
+# Files copied in Finder are sent as their paths, all of them on one line.
+# If the clipboard contains an image, saves it and sends the file path.
 # Otherwise falls back to normal text paste.
 
 set -euo pipefail
@@ -18,6 +19,45 @@ OUTPUT_FORMAT="{path}"
 # Must equal paw_cache.py's DEFAULT_MAX_CACHE_BYTES; a static test asserts they agree.
 DEFAULT_MAX_CACHE_BYTES=1073741824
 QUOTA_MAX="$DEFAULT_MAX_CACHE_BYTES"
+
+# At most this many Finder paths are typed in one paste. Must equal MAX_FILES in the
+# JavaScript below; a static test asserts they agree.
+MAX_CLIPBOARD_FILES=100
+
+# Every file URL on the clipboard, for one osascript call.
+#
+# The two AppleScript calls this replaces ("clipboard info", then "the clipboard as furl")
+# could only ever name the first of several files copied in Finder. The answer has two
+# lines. The first is how many usable file URLs the clipboard holds; the second is the
+# line to type: up to MAX_FILES of them, separated by one space, each left bare when it
+# needs no quoting and single-quoted otherwise, which is the form Finder produces when
+# you drag files into a terminal. A file that no longer exists, or whose path cannot be
+# typed as one line, is not usable and is left out of both lines. Nothing but file URLs
+# is read from the clipboard.
+PAW_CLIPBOARD_FILES_JXA=''
+IFS= read -r -d '' PAW_CLIPBOARD_FILES_JXA <<'JXA' || true
+ObjC.import("AppKit");
+var MAX_FILES = 100;
+// Tests point this at a private pasteboard by exporting PAW_PASTEBOARD_NAME; nothing else sets it.
+var named = ObjC.unwrap($.NSProcessInfo.processInfo.environment.objectForKey("PAW_PASTEBOARD_NAME"));
+var pasteboard = named ? $.NSPasteboard.pasteboardWithName(named) : $.NSPasteboard.generalPasteboard;
+var items = pasteboard.pasteboardItems, paths = [], total = 0;
+for (var i = 0; items && i < items.count; i++) {
+  var s = items.objectAtIndex(i).stringForType("public.file-url");
+  if (!s || s.isNil()) continue;
+  var u = $.NSURL.URLWithString(s);
+  if (!u || u.isNil() || !u.isFileURL) continue;
+  var p = ObjC.unwrap(u.path);
+  if (typeof p !== "string" || p.charAt(0) !== "/" || /[\n\r]/.test(p)) continue;
+  if (!$.NSFileManager.defaultManager.fileExistsAtPath(p)) continue;
+  total++;
+  if (paths.length < MAX_FILES) paths.push(p);
+}
+function quoted(p) {
+  return /^\/[A-Za-z0-9_\/.@%+=,:-]+$/.test(p) ? p : "'" + p.replace(/'/g, "'\\''") + "'";
+}
+total + "\n" + paths.map(quoted).join(" ");
+JXA
 
 log() {
     echo "$(date '+%Y-%m-%d %H:%M:%S') [tmux-paste] $*" >> "$PAW_LOG_FILE" 2>/dev/null || true
@@ -139,7 +179,11 @@ paste_text() {
         return 0
     fi
 
-    if tmux set-buffer -- "$text" && tmux paste-buffer -dp; then
+    # The text goes in on standard input, never as an argument. tmux carries a command's
+    # arguments through its client/server channel, which caps one argument far below a
+    # long clipboard: 16 KB is accepted, 32 KB comes back "command too long", and the paste
+    # ended with nothing typed. The buffer itself has no such limit.
+    if printf '%s' "$text" | tmux load-buffer - && tmux paste-buffer -dp; then
         return 0
     fi
 
@@ -314,8 +358,32 @@ trigger_cache_cleanup() {
     rm -f -- "$exclude_file"
 }
 
+# The line to type when the clipboard holds Finder files, as "<usable count><TAB><line>".
+# Prints nothing when there are none, when osascript fails, or when the answer is not in
+# the shape described above, so the caller goes on to the image and text paths as before.
+clipboard_files_line() {
+    local answer total line
+    answer="$(osascript -l JavaScript -e "$PAW_CLIPBOARD_FILES_JXA" 2>/dev/null)" || return 0
+    if [[ "$answer" != *$'\n'* ]]; then
+        return 0
+    fi
+    total="${answer%%$'\n'*}"
+    line="${answer#*$'\n'}"
+    case "$total" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    if [[ "$line" == *$'\n'* ]] || [ -z "$line" ]; then
+        return 0
+    fi
+    # The length check keeps a nonsensical count from overflowing the comparison.
+    if [ "${#total}" -le 9 ] && [ "$total" -gt "$MAX_CLIPBOARD_FILES" ]; then
+        log "Clipboard holds $total files; pasting the first $MAX_CLIPBOARD_FILES"
+    fi
+    printf '%s\t%s' "$total" "$line"
+}
+
 main() {
-    local has_file file_path FILENAME FILEPATH OUTPUT STAGING STAGING_NAME IMAGE_SIZE SEND_STATUS
+    local file_answer file_total file_line FILENAME FILEPATH OUTPUT STAGING STAGING_NAME IMAGE_SIZE SEND_STATUS
 
     if ! command -v pngpaste &>/dev/null; then
         log "pngpaste not found, falling back to text paste"
@@ -323,30 +391,20 @@ main() {
         return 0
     fi
 
-    # Check if clipboard contains a file reference (e.g. file copied in Finder)
+    # Check if the clipboard contains file references (files or folders copied in Finder).
     # Must come before pngpaste check, because Finder also puts the file icon
     # as an image into the clipboard.
-    # Use "clipboard info" to verify the type exists, not coercion which can
-    # convert plain text into a bogus file URL.
-    has_file=$(osascript -e 'try
-clipboard info for «class furl»
-return "yes"
-on error
-return "no"
-end try' 2>/dev/null) || true
-
-    if [ "$has_file" = "yes" ]; then
-        file_path=$(osascript -e 'try
-return POSIX path of (the clipboard as «class furl»)
-on error
-return ""
-end try' 2>/dev/null) || true
-
-        if [ -n "$file_path" ] && [ -e "$file_path" ]; then
-            log "Pasted file path: $file_path"
-            send_text_to_tmux "$file_path"
-            return 0
+    file_answer="$(clipboard_files_line)" || true
+    file_total="${file_answer%%$'\t'*}"
+    file_line="${file_answer#*$'\t'}"
+    if [ -n "$file_answer" ] && [ -n "$file_line" ]; then
+        if [ "$file_total" -gt 1 ]; then
+            log "Pasted file paths: $file_line"
+        else
+            log "Pasted file path: $file_line"
         fi
+        send_text_to_tmux "$file_line"
+        return 0
     fi
 
     if pngpaste - > /dev/null 2>&1; then

@@ -66,7 +66,7 @@ assert_tmux_calls() {
 
 assert_main_locals() {
     local name
-    for name in has_file file_path FILENAME FILEPATH OUTPUT STAGING STAGING_NAME IMAGE_SIZE SEND_STATUS; do
+    for name in file_answer file_total file_line FILENAME FILEPATH OUTPUT STAGING STAGING_NAME IMAGE_SIZE SEND_STATUS; do
         if declare -p "$name" >/dev/null 2>&1; then
             printf 'leaked to global scope: %s\n' "$name" >&2
             return 1
@@ -87,15 +87,26 @@ command() {
 
 osascript() {
     record_call osascript
-    if [[ "${2:-}" == *"clipboard info"* ]] && [ "${MOCK_FURL_INFO_SET:-0}" = "1" ]; then
-        printf '%s' "$MOCK_FURL_INFO"
+    # The only osascript call Paw makes is the file-URL lister, handed over as JavaScript
+    # source. Anything else (the old AppleScript pair, say) is a regression.
+    if [ "$#" -ne 4 ] || [ "$1" != "-l" ] || [ "$2" != "JavaScript" ] || [ "$3" != "-e" ] \
+        || [[ "$4" != *"public.file-url"* ]]; then
+        printf 'unexpected osascript call: %s\n' "$*" >&2
+        return 1
+    fi
+    if [ "${MOCK_FURL_FAIL:-0}" = "1" ]; then
+        return 1
+    fi
+    if [ "${MOCK_FURL_RAW_SET:-0}" = "1" ]; then
+        printf '%s' "$MOCK_FURL_RAW"
         return 0
     fi
-    if [[ "${2:-}" != *"clipboard info"* ]] && [ "${MOCK_FURL_PATH_SET:-0}" = "1" ]; then
-        printf '%s' "$MOCK_FURL_PATH"
+    if [ "${MOCK_FURL_TOTAL_SET:-0}" = "1" ]; then
+        printf '%s\n%s' "$MOCK_FURL_TOTAL" "$MOCK_FURL_LINE"
         return 0
     fi
-    return 1
+    # With nothing configured, the real lister's answer for a clipboard without files.
+    printf '0\n'
 }
 
 write_staged_png() {
@@ -240,14 +251,19 @@ date() {
 }
 
 tmux() {
-    local command_name="$1"
+    local command_name="$1" received
     record_call tmux
     printf '%s\n' "$command_name" >> "$MOCK_TMUX_CALLS_FILE"
 
     case "$command_name" in
-        set-buffer)
-            if [ "$#" -eq 3 ] && [ "$2" = "--" ] && [ "${MOCK_EXPECT_SET_BUFFER_SET:-0}" = "1" ] && [ "$3" = "$MOCK_EXPECT_SET_BUFFER" ]; then
-                return "${MOCK_SET_BUFFER_STATUS:-0}"
+        # No set-buffer case on purpose: text must arrive on standard input. A paste that
+        # goes back to passing it as an argument fails here the way real tmux refuses it.
+        load-buffer)
+            if [ "$#" -eq 2 ] && [ "$2" = "-" ] && [ "${MOCK_EXPECT_LOAD_BUFFER_SET:-0}" = "1" ]; then
+                received="$(cat)"
+                if [ "$received" = "$MOCK_EXPECT_LOAD_BUFFER" ]; then
+                    return "${MOCK_LOAD_BUFFER_STATUS:-0}"
+                fi
             fi
             ;;
         paste-buffer)
@@ -313,19 +329,17 @@ expected="${expected%$'\n'}"
 
 MOCK_PBPASTE_SET=1
 MOCK_PBPASTE_TEXT="$expected"
-MOCK_EXPECT_SET_BUFFER_SET=1
-MOCK_EXPECT_SET_BUFFER="$expected"
+MOCK_EXPECT_LOAD_BUFFER_SET=1
+MOCK_EXPECT_LOAD_BUFFER="$expected"
 MOCK_EXPECT_PASTE_BUFFER=1
 MOCK_PNGPASTE_AVAILABLE=1
-MOCK_FURL_INFO_SET=1
-MOCK_FURL_INFO="no"
 MOCK_LOG_TIMESTAMP_SET=1
 
 export PAW_TMUX_PASTE_SOURCE_ONLY=1
 source "$SCRIPT_PATH"
 main
 
-assert_tmux_calls "set-buffer paste-buffer"
+assert_tmux_calls "load-buffer paste-buffer"
 assert_call_count command 1
 assert_call_count osascript 1
 assert_call_count pngpaste 1
@@ -340,8 +354,8 @@ test_paste_text_fails_closed_when_paste_buffer_fails() {
 expected="fallback text"
 MOCK_PBPASTE_SET=1
 MOCK_PBPASTE_TEXT="$expected"
-MOCK_EXPECT_SET_BUFFER_SET=1
-MOCK_EXPECT_SET_BUFFER="$expected"
+MOCK_EXPECT_LOAD_BUFFER_SET=1
+MOCK_EXPECT_LOAD_BUFFER="$expected"
 MOCK_EXPECT_PASTE_BUFFER=1
 MOCK_PASTE_BUFFER_STATUS=1
     MOCK_LOG_TIMESTAMP_SET=1
@@ -353,7 +367,7 @@ source "$SCRIPT_PATH"
         exit 1
     fi
 
-    assert_tmux_calls "set-buffer paste-buffer"
+    assert_tmux_calls "load-buffer paste-buffer"
 assert_call_count command 0
 assert_call_count osascript 0
 assert_call_count pngpaste 0
@@ -421,8 +435,6 @@ test_invalid_filename_formats_are_rejected_before_save() {
 mkdir -p "\$HOME/.config/paw"
 printf '%s\n' '$config_json' > "\$HOME/.config/paw/config.json"
 MOCK_PNGPASTE_AVAILABLE=1
-MOCK_FURL_INFO_SET=1
-MOCK_FURL_INFO="no"
 MOCK_IMAGE_PROBE=1
 MOCK_LOG_TIMESTAMP_SET=1
 
@@ -450,8 +462,6 @@ expected_path="\$HOME/.config/paw/images/\$filename"
 sentinel="\$HOME/sentinel"
 printf 'keep' > "\$sentinel"
 MOCK_PNGPASTE_AVAILABLE=1
-MOCK_FURL_INFO_SET=1
-MOCK_FURL_INFO="no"
 MOCK_IMAGE_PROBE=1
 MOCK_IMAGE_SAVE="$image_save"
 MOCK_PARTIAL_TARGET="\$sentinel"
@@ -460,8 +470,8 @@ MOCK_TIMESTAMP_SET=1
 MOCK_TIMESTAMP="20260726_115100"
 MOCK_PBPASTE_SET=1
 MOCK_PBPASTE_TEXT="fallback"
-MOCK_EXPECT_SET_BUFFER_SET=1
-MOCK_EXPECT_SET_BUFFER="fallback"
+MOCK_EXPECT_LOAD_BUFFER_SET=1
+MOCK_EXPECT_LOAD_BUFFER="fallback"
 MOCK_EXPECT_PASTE_BUFFER=1
 MOCK_LOG_TIMESTAMP_SET=1
 
@@ -494,8 +504,6 @@ printf '{"paste_image":{"save_directory":"%s"}}\n' "\$configured_root" > "\$HOME
 filename="20260726_115100.png"
 expected_path="\$configured_root/\$filename"
 MOCK_PNGPASTE_AVAILABLE=1
-MOCK_FURL_INFO_SET=1
-MOCK_FURL_INFO="no"
 MOCK_IMAGE_PROBE=1
 MOCK_IMAGE_SAVE=partial-fail
 MOCK_STAGING_DIR="\$configured_root"
@@ -503,8 +511,8 @@ MOCK_TIMESTAMP_SET=1
 MOCK_TIMESTAMP="20260726_115100"
 MOCK_PBPASTE_SET=1
 MOCK_PBPASTE_TEXT="fallback"
-MOCK_EXPECT_SET_BUFFER_SET=1
-MOCK_EXPECT_SET_BUFFER="fallback"
+MOCK_EXPECT_LOAD_BUFFER_SET=1
+MOCK_EXPECT_LOAD_BUFFER="fallback"
 MOCK_EXPECT_PASTE_BUFFER=1
 MOCK_LOG_TIMESTAMP_SET=1
 
@@ -544,8 +552,8 @@ test_pngpaste_missing_falls_back_to_text() {
 expected="clipboard text"
 MOCK_PBPASTE_SET=1
 MOCK_PBPASTE_TEXT="$expected"
-MOCK_EXPECT_SET_BUFFER_SET=1
-MOCK_EXPECT_SET_BUFFER="$expected"
+MOCK_EXPECT_LOAD_BUFFER_SET=1
+MOCK_EXPECT_LOAD_BUFFER="$expected"
 MOCK_EXPECT_PASTE_BUFFER=1
 MOCK_LOG_TIMESTAMP_SET=1
 
@@ -553,7 +561,7 @@ export PAW_TMUX_PASTE_SOURCE_ONLY=1
 source "$SCRIPT_PATH"
 main
 
-assert_tmux_calls "set-buffer paste-buffer"
+assert_tmux_calls "load-buffer paste-buffer"
 assert_call_count command 1
 assert_call_count osascript 0
 assert_call_count pngpaste 0
@@ -565,29 +573,29 @@ EOF
 
 test_finder_file_path_is_sent() {
     run_isolated <<'EOF'
-finder_path="$HOME/finder file.txt"
+finder_path="$HOME/finder-file.txt"
 touch "$finder_path"
 MOCK_PNGPASTE_AVAILABLE=1
-MOCK_FURL_INFO_SET=1
-MOCK_FURL_INFO="yes"
-MOCK_FURL_PATH_SET=1
-MOCK_FURL_PATH="$finder_path"
+MOCK_FURL_TOTAL_SET=1
+MOCK_FURL_TOTAL=1
+MOCK_FURL_LINE="$finder_path"
 MOCK_EXPECT_SEND_KEYS_SET=1
 MOCK_EXPECT_SEND_KEYS="$finder_path"
 MOCK_LOG_TIMESTAMP_SET=1
 
 export PAW_TMUX_PASTE_SOURCE_ONLY=1
 source "$SCRIPT_PATH"
-unset has_file file_path FILENAME FILEPATH OUTPUT
+unset file_answer file_total file_line FILENAME FILEPATH OUTPUT
 main
 
 assert_tmux_calls "send-keys"
 assert_call_count command 1
-assert_call_count osascript 2
+assert_call_count osascript 1
 assert_call_count pngpaste 0
 assert_call_count pbpaste 0
 assert_call_count tmux 1
 assert_call_count date 1
+grep -F "Pasted file path: $finder_path" "$PAW_LOG_FILE"
 assert_main_locals
 EOF
 }
@@ -597,10 +605,10 @@ test_missing_finder_path_continues_to_image_paste() {
 filename="20260726_115100.png"
 expected_path="$HOME/.config/paw/images/$filename"
 MOCK_PNGPASTE_AVAILABLE=1
-MOCK_FURL_INFO_SET=1
-MOCK_FURL_INFO="yes"
-MOCK_FURL_PATH_SET=1
-MOCK_FURL_PATH="$HOME/missing finder file.txt"
+# The lister leaves out a file that no longer exists, so its answer has nothing to send.
+MOCK_FURL_TOTAL_SET=1
+MOCK_FURL_TOTAL=0
+MOCK_FURL_LINE=""
 MOCK_IMAGE_PROBE=1
 MOCK_IMAGE_SAVE=success
 MOCK_STAGING_DIR="$HOME/.config/paw/images"
@@ -618,7 +626,7 @@ main
 [ ! -e "$(staging_path)" ]
 assert_tmux_calls "send-keys"
 assert_call_count command 1
-assert_call_count osascript 2
+assert_call_count osascript 1
 assert_call_count pngpaste 2
 assert_call_count pbpaste 0
 assert_call_count tmux 1
@@ -631,8 +639,6 @@ filename="20260726_115100.png"
 expected_path="$HOME/.config/paw/images/$filename"
 expected_output="path=$expected_path; filename=$filename; dir=$HOME/.config/paw/images"
 MOCK_PNGPASTE_AVAILABLE=1
-MOCK_FURL_INFO_SET=1
-MOCK_FURL_INFO="no"
 MOCK_IMAGE_PROBE=1
 MOCK_IMAGE_SAVE=success
 MOCK_STAGING_DIR="$HOME/.config/paw/images"
@@ -645,7 +651,7 @@ MOCK_LOG_TIMESTAMP_SET=1
 export PAW_TMUX_PASTE_SOURCE_ONLY=1
 source "$SCRIPT_PATH"
 OUTPUT_FORMAT="path={path}; filename={filename}; dir={dir}"
-unset has_file file_path FILENAME FILEPATH OUTPUT STAGING STAGING_NAME IMAGE_SIZE SEND_STATUS
+unset file_answer file_total file_line FILENAME FILEPATH OUTPUT STAGING STAGING_NAME IMAGE_SIZE SEND_STATUS
 main
 
 [ -f "$expected_path" ]
@@ -669,8 +675,6 @@ expected_path="$HOME/.config/paw/images/$filename"
     sentinel="$HOME/.config/paw/images/keep.txt"
 fallback_text="fallback clipboard text"
 MOCK_PNGPASTE_AVAILABLE=1
-MOCK_FURL_INFO_SET=1
-MOCK_FURL_INFO="no"
 MOCK_IMAGE_PROBE=1
 MOCK_IMAGE_SAVE=partial-fail
 MOCK_STAGING_DIR="$HOME/.config/paw/images"
@@ -678,8 +682,8 @@ MOCK_TIMESTAMP_SET=1
 MOCK_TIMESTAMP="20260726_115100"
 MOCK_PBPASTE_SET=1
 MOCK_PBPASTE_TEXT="$fallback_text"
-MOCK_EXPECT_SET_BUFFER_SET=1
-MOCK_EXPECT_SET_BUFFER="$fallback_text"
+MOCK_EXPECT_LOAD_BUFFER_SET=1
+MOCK_EXPECT_LOAD_BUFFER="$fallback_text"
 MOCK_EXPECT_PASTE_BUFFER=1
 MOCK_LOG_TIMESTAMP_SET=1
 
@@ -696,7 +700,7 @@ source "$SCRIPT_PATH"
     [ "$(stat -f %i "$sentinel")" = "$sentinel_inode" ]
     [ "$(cat "$sentinel")" = "sentinel content" ]
     assert_rm_calls "-f -- $(staging_path)"
-    assert_tmux_calls "set-buffer paste-buffer"
+    assert_tmux_calls "load-buffer paste-buffer"
 assert_call_count command 1
 assert_call_count osascript 1
 assert_call_count pngpaste 2
@@ -710,8 +714,6 @@ image_paste_prelude() {
 filename="20260726_115100.png"
 expected_path="$HOME/.config/paw/images/$filename"
 MOCK_PNGPASTE_AVAILABLE=1
-MOCK_FURL_INFO_SET=1
-MOCK_FURL_INFO="no"
 MOCK_IMAGE_PROBE=1
 MOCK_IMAGE_SAVE=success
 MOCK_IMAGE_PAD=120
@@ -773,8 +775,8 @@ MOCK_QUOTA_JSON='{"allowed":false,"enforced":true,"size":128,"max":64,"reason_co
 MOCK_QUOTA_RC=5
 MOCK_PBPASTE_SET=1
 MOCK_PBPASTE_TEXT="fallback clipboard text"
-MOCK_EXPECT_SET_BUFFER_SET=1
-MOCK_EXPECT_SET_BUFFER="fallback clipboard text"
+MOCK_EXPECT_LOAD_BUFFER_SET=1
+MOCK_EXPECT_LOAD_BUFFER="fallback clipboard text"
 MOCK_EXPECT_PASTE_BUFFER=1
 
 export PAW_TMUX_PASTE_SOURCE_ONLY=1
@@ -786,7 +788,7 @@ main
 [ "\$(cat "\$sentinel")" = "neighbour" ]
 assert_rm_calls "-f -- \$(staging_path)"
 assert_cache_calls "\$MOCK_CACHE_SCRIPT check-quota --size 128 --json"
-assert_tmux_calls "set-buffer paste-buffer"
+assert_tmux_calls "load-buffer paste-buffer"
 grep -F "Refusing to save image:" "\$PAW_LOG_FILE"
 grep -F "size=128 max=64" "\$PAW_LOG_FILE"
 EOF
@@ -981,6 +983,150 @@ fi
 EOF
 }
 
+test_long_clipboard_text_travels_on_stdin_not_as_an_argument() {
+    run_isolated <<'EOF'
+# Far past what tmux accepts as one command argument: 16 KB passes, 32 KB is refused.
+expected=""
+line="0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789\n"
+for ((index = 0; index < 4096; index++)); do
+    expected="${expected}${line}"
+done
+expected="${expected%$'\n'}"
+[ "${#expected}" -gt 300000 ]
+
+MOCK_PBPASTE_SET=1
+MOCK_PBPASTE_TEXT="$expected"
+MOCK_EXPECT_LOAD_BUFFER_SET=1
+MOCK_EXPECT_LOAD_BUFFER="$expected"
+MOCK_EXPECT_PASTE_BUFFER=1
+MOCK_PNGPASTE_AVAILABLE=1
+MOCK_LOG_TIMESTAMP_SET=1
+
+export PAW_TMUX_PASTE_SOURCE_ONLY=1
+source "$SCRIPT_PATH"
+main
+
+# The tmux mock answers "load-buffer -" only when standard input carries exactly this
+# text, and refuses every set-buffer call, so getting here means it arrived intact.
+assert_tmux_calls "load-buffer paste-buffer"
+assert_call_count tmux 2
+if grep -F "refusing to send text" "$PAW_LOG_FILE"; then
+    printf 'the long paste was refused\n' >&2
+    exit 1
+fi
+EOF
+}
+
+test_several_finder_paths_are_sent_on_one_line() {
+    run_isolated <<'EOF'
+# The lister's answer for three files copied in Finder, one of which needs quoting.
+one="$HOME/one.txt"
+two="'$HOME/two words.txt'"
+three="$HOME/three.txt"
+line="$one $two $three"
+MOCK_PNGPASTE_AVAILABLE=1
+MOCK_FURL_TOTAL_SET=1
+MOCK_FURL_TOTAL=3
+MOCK_FURL_LINE="$line"
+MOCK_EXPECT_SEND_KEYS_SET=1
+MOCK_EXPECT_SEND_KEYS="$line"
+MOCK_LOG_TIMESTAMP_SET=1
+
+export PAW_TMUX_PASTE_SOURCE_ONLY=1
+source "$SCRIPT_PATH"
+unset file_answer file_total file_line FILENAME FILEPATH OUTPUT
+main
+
+assert_tmux_calls "send-keys"
+assert_call_count command 1
+assert_call_count osascript 1
+assert_call_count pngpaste 0
+assert_call_count pbpaste 0
+assert_call_count tmux 1
+assert_call_count date 1
+grep -F "Pasted file paths: $line" "$PAW_LOG_FILE"
+assert_main_locals
+EOF
+}
+
+test_a_finder_list_over_the_limit_is_cut_and_logged() {
+    run_isolated <<'EOF'
+line=""
+for ((index = 0; index < 100; index++)); do
+    line="${line}${line:+ }$HOME/file-$index.txt"
+done
+MOCK_PNGPASTE_AVAILABLE=1
+MOCK_FURL_TOTAL_SET=1
+MOCK_FURL_TOTAL=150
+MOCK_FURL_LINE="$line"
+MOCK_EXPECT_SEND_KEYS_SET=1
+MOCK_EXPECT_SEND_KEYS="$line"
+MOCK_LOG_TIMESTAMP_SET=1
+
+export PAW_TMUX_PASTE_SOURCE_ONLY=1
+source "$SCRIPT_PATH"
+unset file_answer file_total file_line FILENAME FILEPATH OUTPUT
+main
+
+assert_tmux_calls "send-keys"
+grep -F "Clipboard holds 150 files; pasting the first 100" "$PAW_LOG_FILE"
+grep -F "Pasted file paths: $line" "$PAW_LOG_FILE"
+assert_main_locals
+EOF
+}
+
+test_an_answer_that_is_not_a_file_list_is_ignored() {
+    run_isolated <<'EOF'
+# Whatever osascript prints is acted on only when it has the lister's two-line shape.
+MOCK_PNGPASTE_AVAILABLE=1
+MOCK_FURL_RAW_SET=1
+MOCK_FURL_RAW="yes"
+MOCK_PBPASTE_SET=1
+MOCK_PBPASTE_TEXT="clipboard text"
+MOCK_EXPECT_LOAD_BUFFER_SET=1
+MOCK_EXPECT_LOAD_BUFFER="clipboard text"
+MOCK_EXPECT_PASTE_BUFFER=1
+MOCK_LOG_TIMESTAMP_SET=1
+
+export PAW_TMUX_PASTE_SOURCE_ONLY=1
+source "$SCRIPT_PATH"
+main
+
+assert_tmux_calls "load-buffer paste-buffer"
+if grep -F "Pasted file path" "$PAW_LOG_FILE"; then
+    printf 'a non-list answer was typed into the terminal\n' >&2
+    exit 1
+fi
+EOF
+}
+
+test_a_failing_lister_leaves_the_paste_untouched() {
+    run_isolated <<'EOF'
+MOCK_PNGPASTE_AVAILABLE=1
+MOCK_FURL_FAIL=1
+MOCK_PBPASTE_SET=1
+MOCK_PBPASTE_TEXT="clipboard text"
+MOCK_EXPECT_LOAD_BUFFER_SET=1
+MOCK_EXPECT_LOAD_BUFFER="clipboard text"
+MOCK_EXPECT_PASTE_BUFFER=1
+MOCK_LOG_TIMESTAMP_SET=1
+
+export PAW_TMUX_PASTE_SOURCE_ONLY=1
+source "$SCRIPT_PATH"
+main
+
+assert_tmux_calls "load-buffer paste-buffer"
+assert_call_count osascript 1
+EOF
+}
+
+test_the_script_and_its_javascript_agree_on_the_file_limit() {
+    local script_limit javascript_limit
+    script_limit="$(sed -n -E 's/^MAX_CLIPBOARD_FILES=([0-9]+)$/\1/p' "$SCRIPT_PATH")"
+    javascript_limit="$(sed -n -E 's/^var MAX_FILES = ([0-9]+);$/\1/p' "$SCRIPT_PATH")"
+    [ -n "$script_limit" ] && [ "$script_limit" = "$javascript_limit" ]
+}
+
 failed=0
 run_test() {
     local test_name="$1" label="$2"
@@ -1004,6 +1150,12 @@ run_test test_paste_text_skips_tmux_when_clipboard_is_empty "empty clipboard is 
 run_test test_pngpaste_missing_falls_back_to_text "pngpaste missing falls back to text"
 run_test test_finder_file_path_is_sent "Finder file path is sent"
 run_test test_missing_finder_path_continues_to_image_paste "missing Finder path continues to image paste"
+run_test test_several_finder_paths_are_sent_on_one_line "several Finder files are sent on one line"
+run_test test_a_finder_list_over_the_limit_is_cut_and_logged "a Finder list over the limit is cut and logged"
+run_test test_an_answer_that_is_not_a_file_list_is_ignored "an answer that is not a file list is ignored"
+run_test test_a_failing_lister_leaves_the_paste_untouched "a failing lister leaves the paste untouched"
+run_test test_long_clipboard_text_travels_on_stdin_not_as_an_argument "long clipboard text travels on stdin, not as an argument"
+run_test test_the_script_and_its_javascript_agree_on_the_file_limit "the script and its JavaScript agree on the file limit"
 run_test test_image_paste_saves_and_sends_formatted_output "image paste saves and sends formatted output"
 run_test test_failed_image_save_cleans_up_and_falls_back "failed image save cleans up and falls back"
 run_test test_quota_allows_save_then_triggers_cleanup_with_exclude_file "quota allows save then triggers cleanup with exclude file"

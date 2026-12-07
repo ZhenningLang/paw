@@ -77,22 +77,29 @@ make_sandbox() {
 }
 
 stub_tools() {
-    local bin="$1" mode="$2" payload="${3:-}"
+    local bin="$1" mode="$2" payload="${3:-}" count="${4:-1}"
     case "$mode" in
         image)
             printf '#!/bin/sh\nif [ "$1" = "-" ]; then exit 0; fi\nprintf "\\211PNG\\r\\n\\032\\n" > "$1"\nhead -c 1016 /dev/zero | tr "\\0" x >> "$1"\nexit 0\n' > "$bin/pngpaste"
-            printf '#!/bin/sh\nprintf no\n' > "$bin/osascript"
+            printf '#!/bin/sh\nprintf "0\\n"\n' > "$bin/osascript"
             printf '#!/bin/sh\nprintf ""\n' > "$bin/pbpaste"
             ;;
         text)
             printf '#!/bin/sh\nexit 1\n' > "$bin/pngpaste"
-            printf '#!/bin/sh\nprintf no\n' > "$bin/osascript"
+            printf '#!/bin/sh\nprintf "0\\n"\n' > "$bin/osascript"
             printf '#!/bin/sh\nprintf "%%s" "%s"\n' "$payload" > "$bin/pbpaste"
             ;;
         finder)
+            # The lister's answer for files copied in Finder: the usable count on the first
+            # line, the line to type on the second (already quoted the way the lister does it).
             printf '#!/bin/sh\nexit 1\n' > "$bin/pngpaste"
-            printf '#!/bin/sh\ncase "$*" in *"clipboard info"*) printf yes;; *) printf "%%s" "%s";; esac\n' "$payload" > "$bin/osascript"
+            printf '#!/bin/sh\nprintf "%%s\\n%%s\\n" "%s" "%s"\n' "$count" "$payload" > "$bin/osascript"
             printf '#!/bin/sh\nprintf X\n' > "$bin/pbpaste"
+            ;;
+        longtext)
+            printf '#!/bin/sh\nexit 1\n' > "$bin/pngpaste"
+            printf '#!/bin/sh\nprintf "0\\n"\n' > "$bin/osascript"
+            printf '#!/bin/sh\nhead -c 1000000 /dev/zero | tr "\\0" a\n' > "$bin/pbpaste"
             ;;
     esac
     chmod +x "$bin"/*
@@ -128,7 +135,7 @@ paste_in_tmux() {
 
 # What did the writer hand to the terminal on its last run?
 last_sent() {
-    grep -E 'Pasted (image|file path):' "$1/.config/paw/paw.log" 2>/dev/null | tail -1
+    grep -E 'Pasted (image|file paths?):' "$1/.config/paw/paw.log" 2>/dev/null | tail -1
 }
 
 # Backdated on purpose: K19 never deletes a file younger than MIN_DELETE_AGE_SECONDS, so
@@ -141,7 +148,7 @@ mk() {
 }
 
 # ------------------------------------------------------------------ A6 scenarios
-step "A6 three user scenarios must not regress"
+step "A6 the user scenarios must not regress"
 
 box="$(make_sandbox)"; write_config "$box" 1073741824
 stub_tools "$box/bin" image
@@ -157,13 +164,32 @@ rm -rf "$box"
 
 box="$(make_sandbox)"; write_config "$box" 1073741824
 target="$box/a file with spaces.png"; printf '%s' "$PNG_MAGIC" > "$target"
-stub_tools "$box/bin" finder "$target"
+# The lister quotes a path that needs it, the way Finder does when you drag a file in.
+stub_tools "$box/bin" finder "'$target'"
 paste_in_tmux "$box"
 sent="$(last_sent "$box")"
-if printf '%s' "$sent" | grep -qF 'a file with spaces.png'; then
-    ok "scenario 2: a Finder path with spaces was sent verbatim"
+if printf '%s' "$sent" | grep -qF "Pasted file path: '$target'"; then
+    ok "scenario 2: a Finder path with spaces was sent, quoted for the shell"
 else
     bad "scenario 2: the Finder path was not sent, got: ${sent:-<nothing>}"
+fi
+if [ -z "$(ls -A "$box/.config/paw/images")" ]; then
+    ok "scenario 2: the file's icon was not saved as a PNG"
+else
+    bad "scenario 2: a file copy left an image in the cache"
+fi
+rm -rf "$box"
+
+box="$(make_sandbox)"; write_config "$box" 1073741824
+one="$box/one.png"; two="$box/two words.png"; three="$box/folder"
+: > "$one"; : > "$two"; mkdir "$three"
+stub_tools "$box/bin" finder "$one '$two' $three" 3
+paste_in_tmux "$box"
+sent="$(last_sent "$box")"
+if printf '%s' "$sent" | grep -qF "Pasted file paths: $one '$two' $three"; then
+    ok "scenario 2b: several Finder files were all sent on one line, not only the first"
+else
+    bad "scenario 2b: several Finder files did not all arrive, got: ${sent:-<nothing>}"
 fi
 rm -rf "$box"
 
@@ -177,6 +203,19 @@ else
     ok "scenario 3: multi-line text stayed in the buffer, unexecuted"
 fi
 rm -f "$marker"; rm -rf "$box"
+
+box="$(make_sandbox)"; write_config "$box" 1073741824
+# 1 MB. tmux takes only a few tens of KB as one command argument (16 KB passes, 32 KB is
+# "command too long"), and the script used to hand it the whole clipboard as one. The text
+# has to go in through standard input; a refusal is written to paw.log, nothing is typed.
+stub_tools "$box/bin" longtext
+paste_in_tmux "$box"
+if grep -q 'paste-buffer failed' "$box/.config/paw/paw.log" 2>/dev/null; then
+    bad "scenario 4: a 1 MB text paste was refused"
+else
+    ok "scenario 4: a 1 MB text paste went through the tmux buffer"
+fi
+rm -rf "$box"
 
 # ------------------------------------------------------------------ A1 rm safety
 step "A1 cleanup deletes only Paw's own output"
