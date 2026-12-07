@@ -106,7 +106,7 @@ export function shellQuote (path: string): string {
 export function readClipboardFiles (run: ExecFileLike = execFile): Promise<ClipboardFiles | null> {
     return new Promise(resolve => {
         const failed = (reason: string) => {
-            appendLog(`Clipboard file lister failed (${reason}); deferring to the native paste`)
+            appendLog(`Clipboard file lister failed (${reason})`)
             resolve(null)
         }
         try {

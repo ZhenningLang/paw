@@ -528,12 +528,12 @@ export function clipboardFormats (clipboard: any): string[] | null {
 
 /**
  * Decide what Cmd+V should insert once files have been ruled out: the path of a clipboard
- * image, or null to run Tabby's own paste. A clipboard that holds file URLs is left alone here
- * -- Finder puts a copied file's icon there as an image too -- pawPaste deals with those
- * first.
+ * image, or null to run Tabby's own paste. pawPaste rules files out first. Finder puts a copied
+ * file's icon on the clipboard too, and that icon is only saved when no path of that file is
+ * usable, just as the tmux path does.
  */
-export function pasteDecision (clipboard: any, when: Date, formats = clipboardFormats(clipboard)): string | null {
-    if (!formats || clipboardHasFileUrl(formats)) {
+export function pasteDecision (clipboard: any, when: Date): string | null {
+    if (!clipboard) {
         return null
     }
     const imageData = readClipboardImage(clipboard)

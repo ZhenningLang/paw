@@ -95,15 +95,16 @@ export async function pawPaste (tab: any, deps: PasteDeps): Promise<void> {
     }
     if (clipboardHasFileUrl(formats)) {
         // Must come before the image path, because Finder also puts the file icon as an image
-        // into the clipboard: a clipboard that holds file URLs never becomes an image paste.
+        // into the clipboard: a path is typed as long as there is a usable one.
         const files = await deps.listFiles()
         if (files && files.paths.length > 0) {
             return pasteFiles(tab, files, deps.nativePaste)
         }
-        appendLog('No usable file paths on the clipboard; deferring to the native paste')
-        return deps.nativePaste()
+        // None is usable, say because the file was deleted after it was copied: the tmux path
+        // goes on to whatever else the clipboard holds, and so does this one.
+        appendLog('No usable file paths on the clipboard; going on to the image and text paths')
     }
-    const output = pasteDecision(deps.clipboard, deps.when, formats)
+    const output = pasteDecision(deps.clipboard, deps.when)
     if (output) {
         tab.sendInput(output)
         return

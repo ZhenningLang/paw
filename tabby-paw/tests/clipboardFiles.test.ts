@@ -78,13 +78,10 @@ test('a path is typed bare when a shell needs no quotes, single-quoted otherwise
 })
 
 test('Tabby quotes a path exactly as the tmux script does', { skip: BASHES.length ? false : 'needs bash' }, () => {
-    // No apostrophe here: paw-tmux-paste.sh's shell_quote gets that wrong, under bash 3.2 and
-    // under bash 5 alike (the T4 report has both). The tests around this one hold the form a
-    // shell reads back unchanged, which is where the tmux script needs to be brought in line.
     const names = [
-        'notes.txt', 'v1.2,a=b+c@d%e:f-g_h', 'two words.txt', '中文 名.txt',
+        'notes.txt', 'v1.2,a=b+c@d%e:f-g_h', 'two words.txt', "it's.txt", "it's 'odd'.txt", '中文 名.txt',
         'semi;colon', 'a$b', 'a`b', 'a!b', 'a~b', 'a#b', 'a*b', 'a?b', 'a[b]', 'a{b}', 'a\\b', 'a|b', 'a&b',
-        'a>b', 'a<b', 'a(b)', 'a\tb', '.hidden', 'trailing ', 'iné',
+        'a>b', 'a<b', 'a(b)', 'a\tb', '.hidden', 'trailing ', "l'iné",
     ]
     const paths = names.map(name => `/Users/me/${name}`)
 
@@ -170,17 +167,17 @@ test('a lister that fails costs a log line and nothing else', async () => {
     const home = sandbox()
     // A lister that throws instead of answering is one more way to fail.
     await paw.readClipboardFiles(() => { throw new Error('osascript could not be started') })
-    assert.match(readLog(home), /Clipboard file lister failed \(Error: osascript could not be started\); deferring to the native paste/)
+    assert.match(readLog(home), /Clipboard file lister failed \(Error: osascript could not be started\)/)
 
     const rows: Array<[any, string, RegExp]> = [
         // What Node reports for a non-zero exit: the message carries the whole command line.
         [{
             code: 1, killed: false, signal: null,
             message: 'Command failed: /usr/bin/osascript -l JavaScript -e ObjC.import("AppKit"); ...',
-        }, 'execution error: Error: -2700\n', /Clipboard file lister failed \(exit 1: execution error: Error: -2700\); deferring to the native paste/],
-        [{ code: null, killed: true, signal: 'SIGTERM' }, '', /Clipboard file lister failed \(no answer within \d+ ms\); deferring to the native paste/],
+        }, 'execution error: Error: -2700\n', /Clipboard file lister failed \(exit 1: execution error: Error: -2700\)/],
+        [{ code: null, killed: true, signal: 'SIGTERM' }, '', /Clipboard file lister failed \(no answer within \d+ ms\)/],
         [{ code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', killed: true, signal: 'SIGTERM' }, '', /more output than a file list can have/],
-        [{ code: 'ENOENT', killed: false, signal: null }, '', /Clipboard file lister failed \(exit ENOENT\); deferring to the native paste/],
+        [{ code: 'ENOENT', killed: false, signal: null }, '', /Clipboard file lister failed \(exit ENOENT\)/],
     ]
     for (const [error, stderr, expected] of rows) {
         const logStart = readLog(home).length

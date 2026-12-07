@@ -287,25 +287,41 @@ test('a Tabby that cannot be handed text never has the list typed line by line',
     assert.match(readLog(home), /Could not hand the file list to Tabby's paste; deferring to the native paste/)
 })
 
-test('a file on the clipboard never becomes an image paste', async () => {
+test('with no usable Finder path, Tabby follows tmux to the image and text paths', async () => {
+    for (const [label, files] of [
+        ['the lister failed', null],
+        ['the copied file was deleted', { total: 0, paths: [] }],
+    ] as Array<[string, ClipboardFiles | null]>) {
+        const home = sandbox()
+        const fake = fakeTabby()
+        // Finder puts the file's icon on the clipboard as an image.
+        const clip = clipboard(FILE_URL, true)
+
+        const calls = await run(fake, clip, files)
+
+        assert.equal(calls.tabbyPaste, 0, label)
+        assert.deepEqual(fake.sent, [
+            path.join(home, '.config', 'paw', 'images', 'clipboard_20260102_030405.png'),
+        ], label)
+        assert.equal(fake.clipboardReads(), 0, label)
+        assert.equal(clip.readImageCalls, 1, label)
+        assert.deepEqual(imagesIn(home), ['clipboard_20260102_030405.png'], label)
+        assert.match(
+            readLog(home),
+            /No usable file paths on the clipboard; going on to the image and text paths/,
+            label,
+        )
+    }
+
+    // If the clipboard has no image either, Tabby's own paste is what is left.
     const home = sandbox()
-    // Finder puts the file's icon on the clipboard as an image, and the lister failed.
-    const failed = fakeTabby()
-    const clip = clipboard(FILE_URL, true)
-    const failedCalls = await run(failed, clip, null)
-    assert.equal(failedCalls.tabbyPaste, 1)
-    assert.deepEqual(failed.sent, [NATIVE_PASTE]) // what Tabby's own paste makes of it
-    assert.equal(failed.clipboardReads(), 1)
-    assert.equal(clip.readImageCalls, 0)
-
-    // Copied, then deleted before the paste: nothing usable is left.
-    const gone = fakeTabby()
-    const goneClip = clipboard(FILE_URL, true)
-    assert.equal((await run(gone, goneClip, { total: 0, paths: [] })).tabbyPaste, 1)
-    assert.equal(gone.clipboardReads(), 1)
-    assert.equal(goneClip.readImageCalls, 0)
-
-    assert.match(readLog(home), /No usable file paths on the clipboard; deferring to the native paste/)
+    const noImage = fakeTabby()
+    const noImageClip = clipboard(FILE_URL, false)
+    const calls = await run(noImage, noImageClip, null)
+    assert.equal(calls.tabbyPaste, 1)
+    assert.deepEqual(noImage.sent, [NATIVE_PASTE])
+    assert.equal(noImage.clipboardReads(), 1)
+    assert.equal(noImageClip.readImageCalls, 1)
     assert.deepEqual(imagesIn(home), [])
 })
 
