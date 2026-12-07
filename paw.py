@@ -2,6 +2,8 @@
 """
 Paw - iTerm2 Clipboard Image Paste Plugin
 Detects image in clipboard on Cmd+V, saves to file, pastes the path.
+Files copied in Finder are typed as their path, several of them as a Markdown list,
+the same way paw-tmux-paste.sh does it.
 Word segmentation features are handled by paw.zsh (zsh widget layer).
 """
 
@@ -11,6 +13,7 @@ import sys
 import os
 import json
 import logging
+import re
 import tempfile
 import threading
 from datetime import datetime
@@ -58,6 +61,42 @@ DEFAULT_CONFIG = {
 # Must equal paw_cache.py's DEFAULT_MAX_CACHE_BYTES; a static test asserts they agree.
 DEFAULT_MAX_CACHE_BYTES = 1024 * 1024 * 1024
 
+# At most this many Finder paths are typed in one paste. Must equal MAX_CLIPBOARD_FILES in
+# paw-tmux-paste.sh and MAX_FILES in the lister below; a static test asserts they agree.
+MAX_CLIPBOARD_FILES = 100
+
+# Every file URL on the clipboard, for one osascript call.
+#
+# Byte for byte the PAW_CLIPBOARD_FILES_JXA of paw-tmux-paste.sh, so both paths read the
+# clipboard the same way; a static test asserts the two agree. A raw string, and the newline
+# after its last line is part of it: both are what keeps the text identical.
+#
+# The two AppleScript calls this replaces ("clipboard info", then "the clipboard as furl")
+# could only ever name the first of several files copied in Finder. The answer starts with
+# a line holding how many usable file URLs the clipboard holds, followed by up to
+# MAX_CLIPBOARD_FILES of them, one per line, a folder's path ending in a slash. A file that
+# no longer exists, or whose path cannot be typed as one line, is not usable and is left
+# out. Nothing but file URLs is read from the clipboard.
+PAW_CLIPBOARD_FILES_JXA = r'''ObjC.import("AppKit");
+var MAX_FILES = 100;
+// Tests point this at a private pasteboard by exporting PAW_PASTEBOARD_NAME; nothing else sets it.
+var named = ObjC.unwrap($.NSProcessInfo.processInfo.environment.objectForKey("PAW_PASTEBOARD_NAME"));
+var pasteboard = named ? $.NSPasteboard.pasteboardWithName(named) : $.NSPasteboard.generalPasteboard;
+var items = pasteboard.pasteboardItems, paths = [], total = 0;
+for (var i = 0; items && i < items.count; i++) {
+  var s = items.objectAtIndex(i).stringForType("public.file-url");
+  if (!s || s.isNil()) continue;
+  var u = $.NSURL.URLWithString(s);
+  if (!u || u.isNil() || !u.isFileURL) continue;
+  var p = ObjC.unwrap(u.path);
+  if (typeof p !== "string" || p.charAt(0) !== "/" || /[\n\r]/.test(p)) continue;
+  if (!$.NSFileManager.defaultManager.fileExistsAtPath(p)) continue;
+  total++;
+  if (paths.length < MAX_FILES) paths.push(u.hasDirectoryPath ? p + "/" : p);
+}
+total + "\n" + paths.join("\n");
+'''
+
 QUOTA_FIELDS = {
     "allowed": bool,
     "enforced": bool,
@@ -101,40 +140,73 @@ def load_config():
     return config
 
 
-def clipboard_file_path():
-    """Return the copied file's path when the clipboard holds a Finder file URL.
+def clipboard_files():
+    """Every file URL on the clipboard, as the paths to type; a folder's ends in a slash.
+
+    Returns [] when the clipboard holds no usable file URL, when osascript fails or does
+    not answer in time, or when its answer is not shaped the way the lister shapes it. The
+    caller then goes on to the image and text paths as before.
 
     Finder also puts the file's icon on the clipboard as an image, so this has to be
-    consulted before any image flavour or every file copy writes a junk PNG into the
-    cache. "clipboard info" is used rather than coercion, which happily turns plain
-    text into a bogus file URL.
+    consulted before any image flavour or every file copy writes a junk PNG into the cache.
+    "clipboard info" was used for that rather than coercion, which happily turns plain text
+    into a bogus file URL; the lister goes further and reads nothing but file URLs.
     """
     try:
-        info = subprocess.run(
-            ["osascript", "-e",
-             'try\nclipboard info for «class furl»\nreturn "yes"\n'
-             'on error\nreturn "no"\nend try'],
-            capture_output=True, text=True, timeout=2,
-        )
-        if "yes" not in info.stdout:
-            return None
-        resolved = subprocess.run(
-            ["osascript", "-e",
-             'try\nreturn POSIX path of (the clipboard as «class furl»)\n'
-             'on error\nreturn ""\nend try'],
-            capture_output=True, text=True, timeout=2,
+        answer = subprocess.run(
+            ["osascript", "-l", "JavaScript", "-e", PAW_CLIPBOARD_FILES_JXA],
+            capture_output=True, timeout=2,
         )
     except Exception as error:
         logger.error(f"Clipboard file check failed: {error}")
-        return None
-    path = resolved.stdout.strip()
-    if path and os.path.exists(path):
+        return []
+    if answer.returncode != 0:
+        detail = answer.stderr.decode("utf-8", "replace").strip()[:200]
+        logger.error(f"Clipboard file check failed with status {answer.returncode}: {detail}")
+        return []
+    try:
+        # Bytes, decoded here: osascript writes UTF-8 whatever the locale says, and a path
+        # has to come out as it is named on disk.
+        lines = answer.stdout.decode("utf-8").split("\n")
+    except UnicodeDecodeError as error:
+        logger.error(f"Clipboard file list is not UTF-8: {error}")
+        return []
+    count_line, paths = lines[0], lines[1:]
+    if paths and paths[-1] == "":  # osascript ends its output with a newline
+        paths.pop()
+    if not re.fullmatch(r"[0-9]+", count_line):
+        logger.error("Clipboard file list does not start with a count")
+        return []
+    count = int(count_line)
+    # The lister names every usable file up to the limit, and a path always starts with a
+    # slash. Anything else is not its answer, and typing a guess would be worse than
+    # falling through to the image and text paths.
+    if len(paths) != min(count, MAX_CLIPBOARD_FILES) or not all(p.startswith("/") for p in paths):
+        logger.error("Clipboard file list does not have the shape the lister produces")
+        return []
+    if count > MAX_CLIPBOARD_FILES:
+        logger.info(f"Clipboard holds {count} files; pasting the first {MAX_CLIPBOARD_FILES}")
+    return paths
+
+
+# The paths that need no quoting when typed into a shell: the rule of shell_quote() in
+# paw-tmux-paste.sh.
+SHELL_SAFE_PATH = re.compile(r"/[A-Za-z0-9_/.@%+=,:-]+")
+
+
+def shell_quote(path):
+    """One path as a shell needs it: bare when it needs no quoting, single-quoted otherwise.
+
+    The rule of shell_quote() in paw-tmux-paste.sh, which is also what Finder produces when
+    a file is dragged into a terminal.
+    """
+    if SHELL_SAFE_PATH.fullmatch(path):
         return path
-    return None
+    return "'" + path.replace("'", "'\\''") + "'"
 
 
 def has_clipboard_image():
-    # Finder file URLs are rejected before this runs; see clipboard_file_path().
+    # Finder file URLs are rejected before this runs; see clipboard_files().
     for fmt in ("PNGf", "TIFF"):
         try:
             r = subprocess.run(
@@ -392,6 +464,38 @@ def save_clipboard_image(config):
     return None
 
 
+# What a terminal with bracketed paste mode turned on receives around a paste. iTerm2's own
+# ⌘V puts them there (PTYSession pasteString:flags:); the Python API's async_send_text does
+# not, it only types what it is given.
+BRACKETED_PASTE_START = "\x1b[200~"
+BRACKETED_PASTE_END = "\x1b[201~"
+
+# The control characters iTerm2's own paste removes (iTermPasteHelper's
+# unsafeControlCodeSet): everything below 0x20 except tab, line feed, form feed and
+# carriage return. Inside a bracketed paste an ESC is not text: an ESC[201~ in it ends the
+# paste right there, and whatever follows arrives as keystrokes.
+UNSAFE_CONTROL_CODES = re.compile("[\x00-\x08\x0b\x0e-\x1f]")
+
+
+def terminal_input(text):
+    """What one paste of this text should put on the terminal, or None for nothing.
+
+    A single line is typed as it is. Anything with a line break goes in as one bracketed
+    paste, the way iTerm2's own ⌘V sends it, so a shell takes the whole block into its input
+    instead of running it a line at a time.
+
+    Line breaks are sent as LF: a shell takes CR and LF alike inside a paste, but shows a
+    CRLF as two line breaks. Line breaks at the very end are dropped, as the tmux path drops
+    them; they would only leave an empty line behind.
+    """
+    text = text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+    if not text:
+        return None
+    if "\n" not in text:
+        return text
+    return BRACKETED_PASTE_START + UNSAFE_CONTROL_CODES.sub("", text) + BRACKETED_PASTE_END
+
+
 async def send_text_to_session(session, text):
     """The single place anything reaches the terminal.
 
@@ -399,11 +503,16 @@ async def send_text_to_session(session, text):
     block of text", and a large block of text has newlines in it. Refusing them here is
     what silently swallowed every multi-line paste in iTerm2.
 
-    [未验证] Multi-line text sent this way may bypass the terminal's bracketed-paste
-    wrapping, so a shell can act on the lines. That is the behaviour iTerm2 users already
-    had before Paw's cache work, and it is not something a refusal may be used to avoid.
+    How text goes in matters as much as whether. async_send_text types what it is given
+    and iTerm2 does not wrap it in a bracketed paste (3.6.6: iTermAPIHelper's
+    apiServerSendText hands the text straight to PTYSession writeTask). Typed, a newline is
+    Enter, so a shell ran a pasted block one line at a time. terminal_input() decides what
+    is typed and what is pasted; nothing is ever sent line by line.
     """
-    await session.async_send_text(text)
+    payload = terminal_input(text)
+    if payload is None:
+        return True
+    await session.async_send_text(payload)
     return True
 
 
@@ -412,19 +521,33 @@ async def send_path_to_session(session, path):
 
     Paths are the case the newline gate exists for: iTerm2 has no `send-keys` boundary,
     so a newline inside a generated path would arrive as a second command line, and no
-    legitimate path or output_format expansion contains one.
+    legitimate path or output_format expansion contains one. A carriage return is Enter
+    the same way, so it is refused too.
     """
-    if "\n" in path:
+    if "\n" in path or "\r" in path:
         logger.error("Refusing to send a path containing a newline")
         return False
     return await send_text_to_session(session, path)
 
 
+def markdown_list(paths):
+    """Several paths as Hermes Desktop shows several files: one block per file."""
+    return "\n".join(f"- {path}" for path in paths)
+
+
 async def handle_paste(session, config):
-    file_path = clipboard_file_path()
-    if file_path:
-        logger.info(f"Pasted file path: {file_path}")
-        await send_path_to_session(session, file_path)
+    paths = clipboard_files()
+    if len(paths) == 1:
+        line = shell_quote(paths[0])
+        logger.info(f"Pasted file path: {line}")
+        await send_path_to_session(session, line)
+        return
+    if len(paths) > 1:
+        # One bracketed paste, never typed: the list has newlines, and a typed newline is
+        # Enter. paw.log keeps showing exactly what was sent, on one line.
+        listing = markdown_list(paths)
+        logger.info(f"Pasted {len(paths)} file paths as a list: {listing.replace(chr(10), ' | ')}")
+        await send_text_to_session(session, listing)
         return
     if has_clipboard_image():
         filepath = save_clipboard_image(config)
