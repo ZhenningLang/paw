@@ -567,7 +567,8 @@ test('a failed publish leaves no staging file behind', () => {
     assert.match(readLog(box), /Failed to save image/)
 })
 
-test('a Finder file copy defers to the native paste and reads no image', () => {
+// The image decision on its own: pawPaste deals with files before it gets here.
+test('the image decision leaves a Finder file copy alone and reads no image', () => {
     const box = sandbox()
     writeFakeCache(box, { quotaStdout: quotaJson() })
     let readImageCalls = 0

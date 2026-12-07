@@ -1,7 +1,7 @@
 {
   "name": "tabby-paw",
   "version": "0.1.0",
-  "description": "Terminal text enhancement for Tabby: Cmd+Z undo, clipboard image paste",
+  "description": "Terminal text enhancement for Tabby: Cmd+Z undo, clipboard image and Finder file paste",
   "keywords": ["tabby-plugin"],
   "main": "dist/index.js",
   "typings": "dist/index.d.ts",

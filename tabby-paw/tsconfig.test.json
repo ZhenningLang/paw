@@ -1,6 +1,6 @@
 {
-  // Deliberately narrower than tsconfig.json: it compiles only the Angular-free helper
-  // and its tests, so `npm test` never has to resolve tabby-core / @angular types.
+  // Deliberately narrower than tsconfig.json: it compiles only the Angular-free helpers
+  // and their tests, so `npm test` never has to resolve tabby-core / @angular types.
   // terminalDecorator.ts is therefore type-checked by `npm run build`, not by `npm test`.
   //
   // skipLibCheck is needed here (and only here) because the installed @types/node targets
@@ -18,5 +18,5 @@
     "rootDir": ".",
     "lib": ["es2019"]
   },
-  "include": ["src/pawCache.ts", "tests/**/*.ts"]
+  "include": ["src/pawCache.ts", "src/clipboardFiles.ts", "src/pawPaste.ts", "tests/**/*.ts"]
 }
