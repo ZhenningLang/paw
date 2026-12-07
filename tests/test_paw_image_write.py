@@ -165,14 +165,21 @@ class ImageWriteSafetyTests(PawModuleTestCase):
                 error.assert_called_once()
 
     def test_send_gate_rejects_newline_from_image_output_format(self):
+        """The newline gate alone, with every clipboard probe faked.
+
+        handle_paste asks clipboard_file_path before the image branch. Left real, that
+        call read the user's clipboard, and a Finder file on it made handle_paste send
+        the file's path and return before the gate was reached.
+        """
         with tempfile.TemporaryDirectory() as root:
             module = self.load_paw(Path(root))
             session = Session()
             image_path = str(Path(root) / "image.png")
             config = {"paste_image": {"output_format": "{path}\nrm -rf /tmp/evil"}}
-            with mock.patch.object(module, "has_clipboard_image", return_value=True), mock.patch.object(
-                module, "save_clipboard_image", return_value=image_path
-            ), mock.patch.object(module.logger, "error") as error:
+            with mock.patch.object(module, "clipboard_file_path", return_value=None), \
+                    mock.patch.object(module, "has_clipboard_image", return_value=True), \
+                    mock.patch.object(module, "save_clipboard_image", return_value=image_path), \
+                    mock.patch.object(module.logger, "error") as error:
                 asyncio.run(module.handle_paste(session, config))
             self.assertEqual(session.sent, [])
             error.assert_called_once_with("Refusing to send a path containing a newline")

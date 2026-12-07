@@ -5,8 +5,8 @@
 # neither read nor changed here, apart from one shape-only check at the very end.
 #
 # The unit suite (paw-tmux-paste.test.sh) mocks osascript, so it proves what Paw does with
-# the lister's answer. This file proves the answer itself: every file is listed, paths are
-# quoted the way a shell needs, and what cannot be typed is left out.
+# the lister's answer. This file proves the answer itself: every item is listed, in order,
+# named as it is on disk, and what cannot be typed is left out.
 
 set -euo pipefail
 
@@ -86,28 +86,29 @@ JXA
 }
 
 TOTAL=""
-LINE=""
+LINES=()
 
 read_lister() {
-    local answer
+    local answer line
     answer="$(/usr/bin/osascript -l JavaScript -e "$JXA" 2>/dev/null)" || return 1
     TOTAL="$answer"
-    LINE=""
-    # With nothing to type the lister's answer is the count alone; $(...) drops its newline.
+    LINES=()
+    # With nothing to list the answer is the count alone; $(...) drops its newline.
     if [[ "$answer" == *$'\n'* ]]; then
         TOTAL="${answer%%$'\n'*}"
-        LINE="${answer#*$'\n'}"
+        while IFS= read -r line; do
+            LINES+=("$line")
+        done <<< "${answer#*$'\n'}"
     fi
 }
 
-# Does the line work as shell words that all name existing files?
-line_is_valid_shell_list() {
-    local expected_count="$1"
-    eval "set -- $LINE"
-    [ "$#" -eq "$expected_count" ] || return 1
-    local word
-    for word in "$@"; do
-        [ -e "$word" ] || return 1
+# Are the listed paths exactly these, in this order?
+listed_paths_are() {
+    [ "${#LINES[@]}" -eq "$#" ] || return 1
+    local line
+    for line in "${LINES[@]}"; do
+        [ "$line" = "$1" ] || return 1
+        shift
     done
 }
 
@@ -119,52 +120,57 @@ mkdir -p "$FILES/folder"
 : > "$FILES/中文 名.txt"
 : > "$FILES/semi;colon.txt"
 
-case_every_file_is_listed_and_quoted_for_a_shell() {
+case_every_item_copied_in_finder_is_listed() {
     put_clipboard "$FILES/plain.txt" "$FILES/two words.txt" "$FILES/it's.txt" \
         "$FILES/中文 名.txt" "$FILES/semi;colon.txt" "$FILES/folder"
     read_lister
-    local expected="$FILES/plain.txt '$FILES/two words.txt' '$FILES/it'\\''s.txt' '$FILES/中文 名.txt' '$FILES/semi;colon.txt' $FILES/folder"
-    [ "$TOTAL" = "6" ] && [ "$LINE" = "$expected" ] && line_is_valid_shell_list 6
+    # Paths come out as they are named on disk, one per line. Only a folder is marked, by a
+    # trailing slash; quoting for a shell is the paste script's job, not the lister's.
+    [ "$TOTAL" = "6" ] && listed_paths_are "$FILES/plain.txt" "$FILES/two words.txt" "$FILES/it's.txt" \
+        "$FILES/中文 名.txt" "$FILES/semi;colon.txt" "$FILES/folder/"
 }
 
 case_a_file_that_no_longer_exists_is_left_out() {
     put_clipboard "$FILES/plain.txt" "$FILES/gone.txt" "$FILES/two words.txt"
     read_lister
-    [ "$TOTAL" = "2" ] && [ "$LINE" = "$FILES/plain.txt '$FILES/two words.txt'" ]
+    [ "$TOTAL" = "2" ] && listed_paths_are "$FILES/plain.txt" "$FILES/two words.txt"
 }
 
 case_plain_text_is_not_a_file_list() {
     put_clipboard "plain text, not a file"
     read_lister
-    [ "$TOTAL" = "0" ] && [ -z "$LINE" ]
+    [ "$TOTAL" = "0" ] && [ "${#LINES[@]}" -eq 0 ]
 }
 
 case_an_empty_clipboard_is_not_a_file_list() {
     put_clipboard
     read_lister
-    [ "$TOTAL" = "0" ] && [ -z "$LINE" ]
+    [ "$TOTAL" = "0" ] && [ "${#LINES[@]}" -eq 0 ]
 }
 
 case_a_long_finder_selection_is_cut_at_the_limit() {
-    local paths=() index
+    local paths=() expected=() index
     for index in $(seq -w 1 103); do
         : > "$FILES/f$index.txt"
         paths+=("$FILES/f$index.txt")
+        if [ "$index" -le 100 ]; then
+            expected+=("$FILES/f$index.txt")
+        fi
     done
     put_clipboard "${paths[@]}"
     read_lister
     # 100 is MAX_CLIPBOARD_FILES in the paste script and MAX_FILES in the lister.
-    [ "$TOTAL" = "103" ] && line_is_valid_shell_list 100
+    [ "$TOTAL" = "103" ] && listed_paths_are "${expected[@]}"
 }
 
 case_without_the_test_hook_the_lister_reads_the_general_clipboard() {
     # Shape only: this must not depend on what the user last copied.
     local answer
     answer="$(env -u PAW_PASTEBOARD_NAME /usr/bin/osascript -l JavaScript -e "$JXA" 2>/dev/null)" || return 1
-    [[ "${answer%%$'\n'*}" =~ ^[0-9]+$ ]] && [[ "${answer#*$'\n'}" != *$'\n'* ]]
+    [[ "${answer%%$'\n'*}" =~ ^[0-9]+$ ]]
 }
 
-run_case "every file copied in Finder is listed and quoted for a shell" case_every_file_is_listed_and_quoted_for_a_shell
+run_case "every item copied in Finder is listed, in order, as it is named" case_every_item_copied_in_finder_is_listed
 run_case "a file that no longer exists is left out" case_a_file_that_no_longer_exists_is_left_out
 run_case "plain text on the clipboard is not a file list" case_plain_text_is_not_a_file_list
 run_case "an empty clipboard is not a file list" case_an_empty_clipboard_is_not_a_file_list

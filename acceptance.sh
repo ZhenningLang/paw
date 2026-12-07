@@ -135,7 +135,7 @@ paste_in_tmux() {
 
 # What did the writer hand to the terminal on its last run?
 last_sent() {
-    grep -E 'Pasted (image|file paths?):' "$1/.config/paw/paw.log" 2>/dev/null | tail -1
+    grep -E 'Pasted (image|([0-9]+ )?file)' "$1/.config/paw/paw.log" 2>/dev/null | tail -1
 }
 
 # Backdated on purpose: K19 never deletes a file younger than MIN_DELETE_AGE_SECONDS, so
@@ -164,8 +164,8 @@ rm -rf "$box"
 
 box="$(make_sandbox)"; write_config "$box" 1073741824
 target="$box/a file with spaces.png"; printf '%s' "$PNG_MAGIC" > "$target"
-# The lister quotes a path that needs it, the way Finder does when you drag a file in.
-stub_tools "$box/bin" finder "'$target'"
+# The lister names the path as it is; the script quotes it for the shell when needed.
+stub_tools "$box/bin" finder "$target"
 paste_in_tmux "$box"
 sent="$(last_sent "$box")"
 if printf '%s' "$sent" | grep -qF "Pasted file path: '$target'"; then
@@ -183,11 +183,12 @@ rm -rf "$box"
 box="$(make_sandbox)"; write_config "$box" 1073741824
 one="$box/one.png"; two="$box/two words.png"; three="$box/folder"
 : > "$one"; : > "$two"; mkdir "$three"
-stub_tools "$box/bin" finder "$one '$two' $three" 3
+# The lister's answer: the usable count, then the paths one per line (a folder ends in a slash).
+stub_tools "$box/bin" finder "$one"$'\n'"$two"$'\n'"$three/" 3
 paste_in_tmux "$box"
 sent="$(last_sent "$box")"
-if printf '%s' "$sent" | grep -qF "Pasted file paths: $one '$two' $three"; then
-    ok "scenario 2b: several Finder files were all sent on one line, not only the first"
+if printf '%s' "$sent" | grep -qF "Pasted 3 file paths as a list: - $one | - $two | - $three/"; then
+    ok "scenario 2b: several Finder files went in as a Markdown list, not only the first"
 else
     bad "scenario 2b: several Finder files did not all arrive, got: ${sent:-<nothing>}"
 fi
