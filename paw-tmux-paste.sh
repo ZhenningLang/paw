@@ -196,17 +196,20 @@ paste_text() {
 # One path as a shell needs it: bare when it needs no quoting, single-quoted otherwise,
 # which is the form Finder produces when a file is dragged into a terminal.
 shell_quote() {
-    local path="$1" quoted
+    local path="$1"
     if [[ "$path" =~ ^/[A-Za-z0-9_/.@%+=,:-]+$ ]]; then
         printf '%s' "$path"
-    else
-        # An apostrophe cannot go inside single quotes, so it is written as '\'': the quotes
-        # close, the apostrophe is escaped, and they open again. sed does the replacing because
-        # bash 3.2 and bash 5 take the backslashes in a "${path//...}" replacement differently,
-        # and neither takes them as this needs.
-        quoted="$(printf '%s' "$path" | sed "s/'/'\\\\''/g")"
-        printf "'%s'" "$quoted"
+        return
     fi
+    # Each apostrophe becomes '\'' (close quote, escaped apostrophe, reopen quote).
+    # Built piece by piece: the replacement in ${path//\'/...} handles backslashes
+    # differently in bash 3.2 and 5.x, and both mis-quote the path.
+    local quoted="" rest="$path"
+    while [[ "$rest" == *"'"* ]]; do
+        quoted="${quoted}${rest%%\'*}'\\''"
+        rest="${rest#*\'}"
+    done
+    printf "'%s%s'" "$quoted" "$rest"
 }
 
 safe_failed_image_cleanup() {

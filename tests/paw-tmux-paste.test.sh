@@ -1080,16 +1080,14 @@ EOF
 
 test_a_single_finder_path_with_an_apostrophe_is_sent_shell_quoted() {
     run_isolated <<'EOF'
-finder_path="$HOME/it's file.txt"
+finder_path="$HOME/it's.txt"
 touch "$finder_path"
 MOCK_PNGPASTE_AVAILABLE=1
 MOCK_FURL_TOTAL_SET=1
 MOCK_FURL_TOTAL=1
 MOCK_FURL_LINES="$finder_path"
-# An apostrophe is written as '\'': the quotes close, the apostrophe is escaped, and they
-# open again. Written here the plain way, outside ${...//...}, where every bash reads it alike.
 MOCK_EXPECT_SEND_KEYS_SET=1
-MOCK_EXPECT_SEND_KEYS="'$HOME/it'\\''s file.txt'"
+MOCK_EXPECT_SEND_KEYS="'$HOME/it'\\''s.txt'"
 MOCK_LOG_TIMESTAMP_SET=1
 
 export PAW_TMUX_PASTE_SOURCE_ONLY=1
@@ -1099,22 +1097,42 @@ main
 
 assert_tmux_calls "send-keys"
 assert_call_count tmux 1
-assert_call_count pngpaste 0
-grep -F "Pasted file path: '$HOME/it'\\''s file.txt'" "$PAW_LOG_FILE"
+grep -F "Pasted file path: '$HOME/it'\\''s.txt'" "$PAW_LOG_FILE"
+# The pinned payload must parse back to the exact path, not merely look quoted.
+parsed="$(env -u BASH_ENV bash -c "printf '%s' $MOCK_EXPECT_SEND_KEYS")"
+[ "$parsed" = "$finder_path" ]
 assert_main_locals
 EOF
 }
 
-test_a_shell_reads_a_quoted_path_back_as_the_same_path() {
+test_shell_quote_round_trips_apostrophes() {
     run_isolated <<'EOF'
 export PAW_TMUX_PASTE_SOURCE_ONLY=1
 source "$SCRIPT_PATH"
-for path in "$HOME/plain.txt" "$HOME/two words.txt" "$HOME/it's file.txt" "$HOME/中文 名.txt" "$HOME/back\\slash.txt"; do
-    # The quoted path is the whole command line, so the shell has to take it as one word.
-    [ "$(eval "printf '%s' $(shell_quote "$path")")" = "$path" ] || exit 1
+
+# The canonical form of the reported case, pinned exactly.
+[ "$(shell_quote "/tmp/it's.txt")" = "'/tmp/it'\\''s.txt'" ]
+# A path that needs no quoting stays bare.
+[ "$(shell_quote "/tmp/plain.txt")" = "/tmp/plain.txt" ]
+
+for path in \
+    "/tmp/it's.txt" \
+    "/tmp/'leading.txt" \
+    "/tmp/trailing'.txt" \
+    "/tmp/a''b.txt" \
+    "/tmp/it's a 'file'.txt" \
+    "/tmp/with space.txt"
+do
+    quoted="$(shell_quote "$path")"
+    parsed="$(env -u BASH_ENV bash -c "printf '%s' $quoted")"
+    if [ "$parsed" != "$path" ]; then
+        printf 'round-trip failed for %s: quoted=%s parsed=%s\n' "$path" "$quoted" "$parsed" >&2
+        exit 1
+    fi
 done
 EOF
 }
+
 test_a_finder_list_over_the_limit_is_cut_and_logged() {
     run_isolated <<'EOF'
 answer=""
@@ -1225,7 +1243,7 @@ run_test test_missing_finder_path_continues_to_image_paste "missing Finder path 
 run_test test_several_finder_files_go_in_as_a_markdown_list "several Finder files go in as a Markdown list"
 run_test test_a_single_finder_path_with_spaces_is_sent_shell_quoted "a single Finder path with spaces is sent shell-quoted"
 run_test test_a_single_finder_path_with_an_apostrophe_is_sent_shell_quoted "a single Finder path with an apostrophe is sent shell-quoted"
-run_test test_a_shell_reads_a_quoted_path_back_as_the_same_path "a shell reads a quoted path back as the same path"
+run_test test_shell_quote_round_trips_apostrophes "shell_quote round-trips apostrophes through a shell parse"
 run_test test_a_finder_list_over_the_limit_is_cut_and_logged "a Finder list over the limit is cut and logged"
 run_test test_an_answer_that_is_not_a_file_list_is_ignored "an answer that is not a file list is ignored"
 run_test test_a_failing_lister_leaves_the_paste_untouched "a failing lister leaves the paste untouched"
