@@ -496,7 +496,10 @@ export function saveClipboardImage (imageData: Buffer, when: Date): string | nul
 /** macOS puts a file's icon on the clipboard as an image when the file itself is copied. */
 export function clipboardHasFileUrl (formats: string[]): boolean {
     return formats.some(format =>
-        format.indexOf('file-url') !== -1 || format.indexOf('NSFilenames') !== -1)
+        format.indexOf('file-url') !== -1 || format.indexOf('NSFilenames') !== -1
+        // Electron can expose macOS file URLs under the standard URI-list name instead.
+        // Tabby 1.0.238 reports Finder copies as text/plain,text/uri-list.
+        || format === 'text/uri-list')
 }
 
 export function readClipboardImage (clipboard: any): Buffer | null {

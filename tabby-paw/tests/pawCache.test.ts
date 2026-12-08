@@ -615,9 +615,11 @@ test('an empty clipboard image defers to the native paste', () => {
     assert.deepEqual(imagesIn(box), [])
 })
 
-test('file URL detection covers both macOS pasteboard spellings', () => {
+test('file URL detection covers macOS pasteboard and Electron spellings', () => {
     assert.equal(paw.clipboardHasFileUrl(['public.file-url']), true)
     assert.equal(paw.clipboardHasFileUrl(['NSFilenamesPboardType']), true)
+    // Observed from Electron in Tabby 1.0.238 for files copied in Finder.
+    assert.equal(paw.clipboardHasFileUrl(['text/plain', 'text/uri-list']), true)
     assert.equal(paw.clipboardHasFileUrl(['public.png', 'public.utf8-plain-text']), false)
 })
 

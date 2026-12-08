@@ -325,6 +325,16 @@ test('with no usable Finder path, Tabby follows tmux to the image and text paths
     assert.deepEqual(imagesIn(home), [])
 })
 
+test("Electron's text/uri-list still takes the file lister", async () => {
+    // The exact formats Electron reported in Tabby 1.0.238 for several Finder files.
+    const fake = fakeTabby({ alternateScreen: true })
+    const calls = await run(fake, clipboard(['text/plain', 'text/uri-list']), THREE_FILES)
+
+    assert.deepEqual(calls, { lister: 1, tabbyPaste: 1 })
+    assert.deepEqual(fake.sent, [bracketed(TYPED_LIST)])
+    assert.equal(fake.clipboardReads(), 0)
+})
+
 test('the lister runs only when the clipboard holds a file URL', async () => {
     const home = sandbox()
 
