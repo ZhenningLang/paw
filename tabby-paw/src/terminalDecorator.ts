@@ -2,7 +2,9 @@ import { Injectable } from '@angular/core'
 import { HotkeysService } from 'tabby-core'
 import { TerminalDecorator, BaseTerminalTabComponent } from 'tabby-terminal'
 
-import { appendLog, pasteDecision } from './pawCache'
+import { appendLog } from './pawCache'
+import { readClipboardFiles } from './clipboardFiles'
+import { pawPaste } from './pawPaste'
 
 function electronClipboard (): any {
     try {
@@ -34,14 +36,16 @@ export class PawTerminalDecorator extends TerminalDecorator {
             }
         }))
 
+        // Every way into a paste -- the hotkey, the context menu, a middle click -- ends in
+        // tab.paste, so this one override covers them all.
         const origPaste = tab.paste.bind(tab)
         tab.paste = async () => {
-            const output = pasteDecision(electronClipboard(), new Date())
-            if (output) {
-                tab.sendInput(output)
-                return
-            }
-            await origPaste()
+            await pawPaste(tab, {
+                clipboard: electronClipboard(),
+                when: new Date(),
+                listFiles: readClipboardFiles,
+                nativePaste: origPaste,
+            })
         }
     }
 }

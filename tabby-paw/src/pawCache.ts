@@ -512,20 +512,28 @@ export function readClipboardImage (clipboard: any): Buffer | null {
 }
 
 /**
- * Decide what Cmd+V should insert: the returned text, or null to run Tabby's own paste.
+ * The pasteboard's format names, or null when they cannot be read.
  */
-export function pasteDecision (clipboard: any, when: Date): string | null {
+export function clipboardFormats (clipboard: any): string[] | null {
     if (!clipboard) {
         return null
     }
-    let formats: string[] = []
     try {
-        formats = clipboard.availableFormats() || []
+        return clipboard.availableFormats() || []
     } catch (error) {
         appendLog(`Could not inspect the clipboard: ${error}`)
         return null
     }
-    if (clipboardHasFileUrl(formats)) {
+}
+
+/**
+ * Decide what Cmd+V should insert once files have been ruled out: the path of a clipboard
+ * image, or null to run Tabby's own paste. pawPaste rules files out first. Finder puts a copied
+ * file's icon on the clipboard too, and that icon is only saved when no path of that file is
+ * usable, just as the tmux path does.
+ */
+export function pasteDecision (clipboard: any, when: Date): string | null {
+    if (!clipboard) {
         return null
     }
     const imageData = readClipboardImage(clipboard)

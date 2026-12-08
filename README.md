@@ -21,6 +21,7 @@
 | 剪贴板图片粘贴 | Ctrl+V / Cmd+V | tmux 按键绑定 + shell 脚本 | 任意终端 + tmux |
 | 剪贴板文件粘贴（Finder 里复制的文件、文件夹，一次多个也行） | Ctrl+V / Cmd+V | tmux 按键绑定 + shell 脚本 | 任意终端 + tmux |
 | 剪贴板文件粘贴（同上） | Cmd+V | iTerm2 Python 插件 | iTerm2 |
+| 剪贴板文件粘贴（同上） | Cmd+V | Tabby 插件 | Tabby |
 | Cmd+Z 撤销 | Cmd+Z | iTerm2 plist 键映射 / Tabby 插件 | iTerm2 / Tabby |
 
 ### 中文分词跳转
@@ -76,7 +77,7 @@ Settings (Cmd+,) → General → Magic → 勾选 **Enable Python API** → 重�
 
 Tabby 插件提供：
 - **Cmd+Z** → 发送 undo 控制字符 (0x1f)
-- **Cmd+V** → 检测剪贴板图片，保存后粘贴路径
+- **Cmd+V** → 剪贴板里是 Finder 复制的文件或文件夹时贴出路径，规则同 tmux：一个按 shell 规则加引号，多个是每行一个的 Markdown 列表；是图片时保存后粘贴路径；否则照常粘贴
 
 ### tmux 图片粘贴
 
@@ -132,7 +133,7 @@ paw cache clean --dry-run   # 列出「将会删除」的清单，不实际删�
 
 三条粘贴路径（iTerm2 / Tabby / tmux）读同一份 `config.json`，所以配额在哪个终端里粘贴都一样生效。
 
-> 在 Finder 里复制**文件**再粘贴时，三条路径都不会把文件图标存成 PNG。iTerm2 和 tmux 贴出来的内容相同：**所有**文件和文件夹的路径都会发到终端里（多个时是每行一个的 Markdown 列表，单个时按 shell 规则加引号），Tabby 则交还给它自带的粘贴行为。
+> 在 Finder 里复制**文件**再粘贴时，三条路径都不会把文件图标存成 PNG，贴出来的内容也相同：**所有**文件和文件夹的路径都会发到终端里（多个时是每行一个的 Markdown 列表，单个时按 shell 规则加引号）。Tabby 的多个文件列表经它自带的粘贴送入，开着「Warn on multi-line paste」会先弹确认框。
 
 ### 图片缓存自动清理
 
@@ -182,7 +183,7 @@ find ~/.config/paw/images -maxdepth 1 -type f -exec chmod 600 {} +
 
 ~/Library/Application Support/tabby/plugins/node_modules/tabby-paw/
 ├── package.json        # Tabby 插件描述
-└── dist/index.js       # Tabby 插件（Cmd+Z + 图片粘贴）
+└── dist/index.js       # Tabby 插件（Cmd+Z + 文件/图片粘贴）
 ```
 
 分词功能链路：`按键 → zsh widget → nc -U socket → jieba daemon → 返回新光标位置 → zle 更新`

@@ -567,7 +567,9 @@ test('a failed publish leaves no staging file behind', () => {
     assert.match(readLog(box), /Failed to save image/)
 })
 
-test('a Finder file copy defers to the native paste and reads no image', () => {
+// The image decision on its own: pawPaste deals with files before it gets here. A file URL is
+// not an exclusion; Finder's icon is what remains when no path of that file is usable.
+test('once files are ruled out, a Finder icon still takes the image path', () => {
     const box = sandbox()
     writeFakeCache(box, { quotaStdout: quotaJson() })
     let readImageCalls = 0
@@ -579,10 +581,12 @@ test('a Finder file copy defers to the native paste and reads no image', () => {
         },
     }
 
-    assert.equal(paw.pasteDecision(clipboard, WHEN), null)
-    assert.equal(readImageCalls, 0)
-    assert.deepEqual(imagesIn(box), [])
-    assert.equal(fs.existsSync(box.record), false)
+    assert.equal(
+        paw.pasteDecision(clipboard, WHEN),
+        path.join(box.home, '.config', 'paw', 'images', 'clipboard_20260102_030405.png'),
+    )
+    assert.equal(readImageCalls, 1)
+    assert.deepEqual(imagesIn(box), ['clipboard_20260102_030405.png'])
 })
 
 test('a plain image without a file URL still takes the image path', () => {
